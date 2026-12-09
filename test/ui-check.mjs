@@ -1904,6 +1904,9 @@ async function cmCheck() {
     const zh = lang === 'zh', tag = 'Code Mode（' + lang + ' ' + scheme + '）：', L1 = zh ? '中文' : '英文', S1 = scheme === 'dark' ? '深色' : '浅色';
     const { ctx, page, errs } = await open({ mode: 'wall', lang, scheme });
     let sent = null; await page.route('**/api/new', async (route) => { sent = JSON.parse(route.request().postData() || '{}'); await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, name: 'ccb-test-cm' }) }); });   // 拦在浏览器里，不真的开会话
+    // 「选了 Codex」那条要能点 Codex：服务按登录 shell 找 codex 命令，CI 的机器上没有，按钮是灰的、点不动（本机装了 codex 才一直是绿的）。
+    // 这里只测界面，/api/new 已经拦在浏览器里，所以把应答里 Codex 的 ok 改成 true；要整份应答（fullState），不然后面几次轮询不带 providers
+    await page.route('**/api/state*', async (route) => { const r = await fullState(route); const j = await r.json(); if (j.providers && j.providers.codex) j.providers.codex.ok = true; await route.fulfill({ response: r, json: j }); });
     // 卡片：recover 的胶囊
     const cap = await ev(page, (R) => { const c = document.querySelector(R), m = c && c.querySelector('.mdl'); if (!m) return null; const cm = m.querySelector('.cm'), t = c.querySelector('.title'), mn = m.querySelector('.mn');
       return { shown: !m.hidden && m.offsetWidth > 0, first: !!cm && m.firstElementChild === cm, cmText: cm ? cm.textContent : null, seen: [...m.querySelectorAll('span')].filter((x) => getComputedStyle(x).display !== 'none').map((x) => x.textContent).join(''),
