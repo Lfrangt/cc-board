@@ -31,8 +31,15 @@ export function browserPath() {
   return process.env.CCBOARD_CHROMIUM || cachedShell() || undefined;
 }
 
+// 关上下文 / 浏览器之前先把拦截撤掉（ignoreErrors）：页面每 1.2 秒轮询一次 /api/state，拦截回调里的 route.fetch 正好在关的那一刻发出去，
+// 就会抛 TargetClosedError，整个 ui-check 当场退出（12/09 PR 的 CI：夹具撑够时间以后，跑到「架构 · 分支负责人」那段红在这里）。这是 Playwright 报错里自己给的办法
+const quiet = async (ctx) => { for (const p of ctx.pages()) await p.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {}); await ctx.unrouteAll({ behavior: 'ignoreErrors' }).catch(() => {}); };
 export async function launch({ args = [], ...rest } = {}) {
-  return chromium.launch({ headless: true, executablePath: browserPath(), args: [...MUTE, ...args], ...rest });
+  const b = await chromium.launch({ headless: true, executablePath: browserPath(), args: [...MUTE, ...args], ...rest });
+  const newContext = b.newContext.bind(b), closeB = b.close.bind(b);
+  b.newContext = async (...a) => { const ctx = await newContext(...a), closeC = ctx.close.bind(ctx); ctx.close = async (...x) => { await quiet(ctx); return closeC(...x); }; return ctx; };
+  b.close = async (...x) => { for (const ctx of b.contexts()) await quiet(ctx); return closeB(...x); };
+  return b;
 }
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
