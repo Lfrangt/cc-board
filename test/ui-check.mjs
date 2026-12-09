@@ -507,7 +507,9 @@ async function remotePreviewCheck() {
     if (zh) {
       await shot(page, 'rpreview-01-page-' + sfx);
       let focused = false; if (fr) { await fr.click('h1').catch(() => {}); focused = await fr.evaluate(() => document.hasFocus()).catch(() => false); }
-      await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('#preview').open, null, { timeout: 3000 }).catch(() => {});
+      // 等到 iframe 也卸载了：dialog 的 open 先变 false，卸载（clearPreview）在之后派发的 close 事件里。只等 open 的话，CI 上有时读到的还是旧网址，
+      // 而且那个晚到的 close 事件会把下一步刚点开的图也清掉（previewReq 被它加一，图的应答作废），后一条跟着红（12/09 PR 的 CI）
+      await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('#preview').open && document.querySelector('#pFrame').getAttribute('src') === 'about:blank', null, { timeout: 3000 }).catch(() => {});
       const shut = await page.evaluate(() => ({ open: document.querySelector('#preview').open, src: document.querySelector('#pFrame').getAttribute('src') }));
       ok(focused && !shut.open && shut.src === 'about:blank', tag + '焦点在沙盒网页里按 Esc 照样关预览（预览端口加的 Esc 脚本在沙盒里也跑），页面跟着卸载', JSON.stringify({ focused, shut }));
     } else {
