@@ -26,6 +26,9 @@ import { spawn, spawnSync } from 'node:child_process'; import crypto from 'node:
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const SERVER = path.resolve(process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : path.join(HERE, '../server.mjs')); const KEEP = process.argv.includes('--keep');
 const PORT = Number(process.env.T_PORT || 4761);
+// --ui 夹具撑多久（秒）。ui-check 在 CI 上已经跑到 10 分钟以上（11/23 起 main 连红：原来的 600 秒到点，夹具服务退出，后面的 page.goto 全是 ERR_CONNECTION_REFUSED）。
+// 会话进程（/bin/sleep）要比夹具活得久，不然跑到后半段卡片会变成「进程退出」
+const UI_SECONDS = Number(process.env.T_UI_SECONDS || 2400), PROC_SECONDS = String(process.argv.includes('--ui') ? Math.max(1500, UI_SECONDS + 300) : 1500);
 fs.mkdirSync(path.join(HERE, '.tmp'), { recursive: true }); fs.mkdirSync(path.join(HERE, 'tmp'), { recursive: true });
 // 这次运行的临时根在 test/tmp/run-*（11/22 起；原来在 test/.tmp/run-*，.gitignore 两个都忽略）。假主目录 = <根>/u/home，整条路径不带点开头的段：
 // 远程预览 [10] 的「主目录的上一级」那道这样才测得到（在 .tmp 下会先被「点开头」那道拦下），上一级 <根>/u 里另放两张图，拿掉那道它就真被列出来。
@@ -86,10 +89,10 @@ function mk(name, status, recs, { statusAgo = 60000, claude = false, reg = null,
   // claude: 进程命令行里带 claude-fake（服务只肯停命令行里带 claude 的进程，归档测试要它真停得掉）
   let pid = 0, child = null;
   if (tmux && TMUX_BIN) {
-    spawnSync(TMUX_BIN, [...TM, 'new-session', '-d', '-s', tmux, '-x', '80', '-y', '20', '/bin/sleep', '1500'], { env: TENV, stdio: 'ignore' });
+    spawnSync(TMUX_BIN, [...TM, 'new-session', '-d', '-s', tmux, '-x', '80', '-y', '20', '/bin/sleep', PROC_SECONDS], { env: TENV, stdio: 'ignore' });
     pid = Number(spawnSync(TMUX_BIN, [...TM, 'list-panes', '-t', tmux, '-F', '#{pane_pid}'], { env: TENV, encoding: 'utf8' }).stdout.trim()) || 0;
   }
-  if (!pid) { child = claude ? spawn(NODE, ['-e', 'setInterval(() => {}, 1e6)', 'claude-fake'], { stdio: 'ignore' }) : spawn('/bin/sleep', ['1500'], { stdio: 'ignore' }); kids.push(child.pid); pid = child.pid; tmux = null; }
+  if (!pid) { child = claude ? spawn(NODE, ['-e', 'setInterval(() => {}, 1e6)', 'claude-fake'], { stdio: 'ignore' }) : spawn('/bin/sleep', [PROC_SECONDS], { stdio: 'ignore' }); kids.push(child.pid); pid = child.pid; tmux = null; }
   const sid = name.padEnd(8, '0') + '-0000-4000-8000-' + String(pid).padStart(12, '0');
   const file = path.join(PROJ, sid + '.jsonl');
   fs.writeFileSync(file, (reg ? [{ type: 'ai-title', aiTitle: 'w-' + name, sessionId: sid }, ...recs] : recs).map((r) => JSON.stringify(r)).join('\n') + '\n');
@@ -654,7 +657,7 @@ const dropName = (args) => { const i = args.indexOf('--name'); return i < 0 ? ar
 
 let ticker = null;
 const hintTick = setInterval(() => { try { append('hint', R.tool(), R.result()); } catch {} }, 800);   // hint 这个会话从头到尾都在正常干活
-const subTick = setInterval(() => { const t = new Date(); for (const f of ['agent-a1.jsonl', 'agent-a2.jsonl', 'agent-a1.meta.json']) { try { fs.utimesSync(path.join(SUBRUN, f), t, t); } catch {} } }, 20000);   // run 的两个子 agent 一直在跑（--ui 场景要撑 10 分钟）
+const subTick = setInterval(() => { const t = new Date(); for (const f of ['agent-a1.jsonl', 'agent-a2.jsonl', 'agent-a1.meta.json']) { try { fs.utimesSync(path.join(SUBRUN, f), t, t); } catch {} } }, 20000);   // run 的两个子 agent 一直在跑（--ui 场景要撑 UI_SECONDS 秒）
 try {
   for (let i = 0; i < 50; i++) { await sleep(200); try { TOKEN = fs.readFileSync(path.join(DATA, '.token'), 'utf8').trim(); const h = await (await fetch('http://127.0.0.1:' + PORT + '/health')).json(); if (h.ok) { console.log('health', JSON.stringify(h).replace(FH, '<假主目录>')); break; } } catch {} }
   // 「在跑」的两个会话每 0.8 秒多一条记录（真在干活的样子）；stall 那个一条不加
@@ -667,7 +670,7 @@ try {
     if (!lostUp) { console.log('UI fixture FAILED: 30 秒内「进程退出」的卡片没出现'); throw new Error('ui-fixture-not-ready'); }
     fs.writeFileSync(path.join(HERE, '.tmp', 'ui-fixture.json'), JSON.stringify({ url: 'http://127.0.0.1:' + PORT + '/?k=' + TOKEN, home: FH, pid: process.pid, sids: Object.fromEntries(Object.entries(S).map(([k, v]) => [k, v.sid])) }));
     console.log('UI fixture ready pid=' + process.pid);
-    await new Promise((resolve) => { process.on('SIGTERM', resolve); process.on('SIGINT', resolve); setTimeout(resolve, Number(process.env.T_UI_SECONDS || 600) * 1000); });
+    await new Promise((resolve) => { process.on('SIGTERM', resolve); process.on('SIGINT', resolve); setTimeout(resolve, UI_SECONDS * 1000); });
     throw new Error('ui-fixture-done');
   }
   let st = await get('/api/state');
@@ -1456,11 +1459,11 @@ try {
   // 判官用哪个号（11/20 judge 换号）：config 写 judgeAccount 时，judge 经钥匙串那一层用它的 token 跑；没额度（429）单独认出来、日志写真原因、卡片写「判官没额度」；
   // 登记了但钥匙串里没 token 的号：不调判官、不退回当前登录的号，马上记「号不可用」。都用只读服务，假钥匙串里只有 good。
   // 重问间隔 5 秒：jBad / jExit 上次判不出来已经过了 6 秒以上（中间隔着上面 srvD 的 4.5 秒），起来就重问；「不收」那一行每个原因只记一次、只在重问之前那段时间里记，间隔 1 秒时赶不上 1.2 秒一拍的扫描（11/20 第一遍绿跑红了两条）
-  const runJ = async (extraCfg, extraEnv, file) => {
+  const runJ = async (extraCfg, extraEnv, file, want = null) => {   // want：这一段要断言的那行日志；不给时等到第一行 fail 和第一行「不收」
     fs.writeFileSync(cfgFile, JSON.stringify({ ...JSON.parse(cfg0), accounts: [{ id: 'good', name: '判官号' }, { id: 'none', name: '还没存 token 的号' }], ...extraCfg }));
     const lf = path.join(ROOT, file), of = fs.openSync(lf, 'w'), n0 = fs.readFileSync(JLOG, 'utf8').split('\n').filter(Boolean).length;
     const sv = spawn(NODE, [SERVER], { env: { ...env, CCBOARD_PORT: String(PORT + 102), CCBOARD_READONLY: '1', CCBOARD_JUDGE_RETRY_MS: '5000', ...extraEnv }, stdio: ['ignore', of, of] }); kids.push(sv.pid);
-    let lg = ''; for (let i = 0; i < 15; i++) { await sleep(1000); lg = fs.readFileSync(lf, 'utf8'); if (/^judge \S+ \S+ fail /m.test(lg) && /^tidy \S+ hold \S+ \S+ 不收：判/m.test(lg)) break; }
+    let lg = ''; for (let i = 0; i < 15; i++) { await sleep(1000); lg = fs.readFileSync(lf, 'utf8'); if (/^judge \S+ \S+ fail /m.test(lg) && /^tidy \S+ hold \S+ \S+ 不收：判/m.test(lg) && (!want || want.test(lg))) break; }
     try { process.kill(sv.pid, 'SIGTERM'); } catch {} await sleep(300);
     fs.writeFileSync(cfgFile, cfg0);
     return { lg, calls: fs.readFileSync(JLOG, 'utf8').split('\n').filter(Boolean).slice(n0).map((x) => JSON.parse(x)) };
@@ -1472,7 +1475,7 @@ try {
   ok(/^tidy \S+ hold \S+ \S+ 不收：判官没额度，拿不准就不收（You've hit your weekly limit/m.test(jq.lg), 'judge 换号：没额度照旧不收（失效关闭），不收的原因写「判官没额度」和那句原话', pick(jq.lg, /^tidy \S+ hold /));
   const jn = await runJ({ judgeAccount: 'none' }, {}, 'server-dry4.out');
   ok(jn.calls.length === 0 && /^judge \S+ \S+ fail 号不可用：none（钥匙串里没有它的 token）$/m.test(jn.lg) && /^tidy \S+ hold \S+ \S+ 不收：判不出来，拿不准就不收$/m.test(jn.lg), 'judge 换号：judgeAccount 登记了但钥匙串里没 token → 一次都不调判官（不悄悄退回当前登录的号），日志记「号不可用」，照旧不收', JSON.stringify(jn.calls.length) + ' ‖ ' + pick(jn.lg, /^(judge|tidy \S+ hold) /));
-  const jd = await runJ({ defaultAccount: 'good' }, {}, 'server-dry5.out');
+  const jd = await runJ({ defaultAccount: 'good' }, {}, 'server-dry5.out', /^judge \S+ \S+ fail 命令失败：boom$/m);   // 先判的可能是 jBad（答非所问），等到 jExit 那一行再停（11/25 CI 红过一次）
   ok(/judgeAccount=跟 defaultAccount，/.test(jd.lg) && jd.calls.length > 0 && jd.calls.every((x) => x.acct === 'good' && x.tok === 'tok-good') && /^judge \S+ \S+ fail 命令失败：boom$/m.test(jd.lg), 'judge 换号：不写 judgeAccount 就跟 defaultAccount；非额度的失败照旧记「命令失败」和 stderr 原文', JSON.stringify(jd.calls.map((x) => [x.acct, x.tok])) + ' ‖ ' + pick(jd.lg, /^(config|judge) /));
 
   console.log('\n[5] 做到一半进程没了 → 留一张卡；空闲时退出的不算');
@@ -1674,11 +1677,14 @@ try {
   ok(kept(PRUNE_KEEP) && kept(PRUNE_GONE), 'prune: 故障前两台测试 tmux 的 spawn/pin 都存在');
   // 真退出的守卫与长故障同拍等待，避免给整套额外增加时长。
   spawnSync(TMUX_BIN, [...TMW(PRUNE_GONE), 'kill-server'], { env: TENV, stdio: 'ignore' });
-  const sock = sockW(PRUNE_KEEP), saved = sock + '.saved';
-  fs.renameSync(sock, saved);
+  const sock = sockW(PRUNE_KEEP), saved = sock + '.saved', fakeAt = sock + '.fake';
+  // 先在旁边造好无监听的套接字，再连着两次 rename 换上去：路径缺的空档只有两次系统调用。
+  // 原来先挪走真套接字、再起 python3 去 bind，CI 上 python3 起得慢（常过 1.2 秒一拍），服务会先看到「路径不在」那一拍，丢掉上一拍的窗格，
+  // 测的就成了「路径消失后又变死套接字」，不是 R4 说的那件事（11/23 起 12 次 CI 里 7 次红在这里）
+  const fakeSock = spawnSync('/usr/bin/python3', ['-c', 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])', fakeAt], { encoding: 'utf8' });
+  if (fakeSock.status !== 0) throw new Error('造无监听套接字失败：' + fakeSock.stderr);
+  fs.renameSync(sock, saved); fs.renameSync(fakeAt, sock);
   try {
-    const fake = spawnSync('/usr/bin/python3', ['-c', 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])', sock], { encoding: 'utf8' });
-    if (fake.status !== 0) throw new Error('造无监听套接字失败：' + fake.stderr);
     await sleep(4800);
     ok(kept(PRUNE_KEEP), 'R1 no server running 一拍：spawn 和 pin 都保留');
     await sleep(8500);

@@ -2975,6 +2975,7 @@ async function lastReplMode(file, sid) {
 }
 
 async function unarchive(sid, human = false) {   // human：/api/unarchive 按 Origin / 配对手机给；排队接回按点「全部接回」的那一下是不是他本人（c.human）。默认不放行（FIX-1：原来默认 true，没带 Origin 的 /api/crash restore 能替他把 agy 接回）
+  await acctWait();                                // 先等号表（只在服务刚起的头一两秒真的等）；放在最前面，下面「先同步占住」那段照旧不隔 await
   const it = archive.items[sid];
   if (!it) return { ok: false, error: '归档里没有它' };
   if (it.state === 'archiving') {                   // 还没真停：直接放回墙上
@@ -3454,7 +3455,9 @@ async function findAgy() {
   console.log(`agy ${new Date().toISOString()} bin ${agyBin || '没找到'} models ${agyModels ? agyModels.ids.length : '没取到'}`);
 }
 // 账号表和「当前登录的是谁」放在内存里，每 30 秒刷新一次：providers() 每次轮询都要调，不能每次都读钥匙串和 170 KB 的 ~/.claude.json
-let acctList = [], loginNow = null, acctLoaded = false;   // acctLoaded：号表读完过一次（判官换号要等它，见 smallModelWaits）
+let acctList = [], loginNow = null, acctLoaded = false, acctFirst = null;   // acctLoaded：号表读完过一次（判官换号要等它，见 smallModelWaits）；acctFirst：启动时那一次读号表
+// 服务刚起、号表还没读完时开窗口 / 接回：先等这一次读完。不然登记了的号会被说成「没有这个账号」（/health 已经通了，号表还是空的；CI 上 restartB 之后马上 /api/new 红过）
+const acctWait = async () => { if (!acctLoaded && acctFirst) await acctFirst; };
 async function refreshAccounts() { acctList = await accountState(CONFIG.accounts, run); loginNow = acctList.length ? loginLabel(HOME) : null; acctLoaded = true; }
 function providers() {
   let cm = null, ce = null, xm = null, xe = null;
@@ -3891,6 +3894,7 @@ const SAFE_ARG = /^[\w.\-:\[\]\/]{1,64}$/;
 const FOLDER_NOTE = '\n\n<system-reminder>这条任务是从总控台新建的，工作目录是主目录。用户没有指定文件夹，也不想被问放在哪里。请自己判断它属于哪个现有项目（先查记忆和 ~/Projects 下的文件夹），在那个项目的文件夹里做；是全新的东西就在 ~/Projects 下新建一个文件夹。不要把工程文件直接放在主目录。</system-reminder>';
 const sameDir = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; } };
 async function newSession(prompt, cwd, opt = {}) {
+  await acctWait();
   let dir = String(cwd || '~').trim().replace(/^~(?=$|\/)/, HOME);
   if (!path.isAbsolute(dir)) dir = path.join(HOME, dir);
   try { if (!fs.statSync(dir).isDirectory()) throw new Error(); } catch { return { ok: false, error: '没有这个文件夹：' + dir }; }
@@ -4584,7 +4588,7 @@ server.listen(PORT, '127.0.0.1', () => {
   if (CONFIG.codex) findCodex();
   if (CONFIG.droid) findDroid();
   if (CONFIG.antigravity) findAgy();
-  refreshAccounts(); setInterval(refreshAccounts, 30000);
+  acctFirst = refreshAccounts().catch(() => {}); setInterval(refreshAccounts, 30000);
   if (updater) { setTimeout(() => updater.tick(), (SANDBOX && Number(process.env.CCBOARD_UPDATE_DELAY_MS)) || 60000).unref(); setInterval(() => updater.tick(), 3600000).unref(); }   // 起来一分钟后查一次，之后每小时看一眼（一天只真连一次）
   fastLoop(); slowLoop(); suggestLoop(); limitsLoop(); scrubTmuxEnv();
 });

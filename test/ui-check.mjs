@@ -507,7 +507,9 @@ async function remotePreviewCheck() {
     if (zh) {
       await shot(page, 'rpreview-01-page-' + sfx);
       let focused = false; if (fr) { await fr.click('h1').catch(() => {}); focused = await fr.evaluate(() => document.hasFocus()).catch(() => false); }
-      await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('#preview').open, null, { timeout: 3000 }).catch(() => {});
+      // 等到 iframe 也卸载了：dialog 的 open 先变 false，卸载（clearPreview）在之后派发的 close 事件里。只等 open 的话，CI 上有时读到的还是旧网址，
+      // 而且那个晚到的 close 事件会把下一步刚点开的图也清掉（previewReq 被它加一，图的应答作废），后一条跟着红（12/09 PR 的 CI）
+      await page.keyboard.press('Escape'); await page.waitForFunction(() => !document.querySelector('#preview').open && document.querySelector('#pFrame').getAttribute('src') === 'about:blank', null, { timeout: 3000 }).catch(() => {});
       const shut = await page.evaluate(() => ({ open: document.querySelector('#preview').open, src: document.querySelector('#pFrame').getAttribute('src') }));
       ok(focused && !shut.open && shut.src === 'about:blank', tag + '焦点在沙盒网页里按 Esc 照样关预览（预览端口加的 Esc 脚本在沙盒里也跑），页面跟着卸载', JSON.stringify({ focused, shut }));
     } else {
@@ -1904,6 +1906,9 @@ async function cmCheck() {
     const zh = lang === 'zh', tag = 'Code Mode（' + lang + ' ' + scheme + '）：', L1 = zh ? '中文' : '英文', S1 = scheme === 'dark' ? '深色' : '浅色';
     const { ctx, page, errs } = await open({ mode: 'wall', lang, scheme });
     let sent = null; await page.route('**/api/new', async (route) => { sent = JSON.parse(route.request().postData() || '{}'); await route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ok: true, name: 'ccb-test-cm' }) }); });   // 拦在浏览器里，不真的开会话
+    // 「选了 Codex」那条要能点 Codex：服务按登录 shell 找 codex 命令，CI 的机器上没有，按钮是灰的、点不动（本机装了 codex 才一直是绿的）。
+    // 这里只测界面，/api/new 已经拦在浏览器里，所以把应答里 Codex 的 ok 改成 true；要整份应答（fullState），不然后面几次轮询不带 providers
+    await page.route('**/api/state*', async (route) => { const r = await fullState(route); const j = await r.json(); if (j.providers && j.providers.codex) j.providers.codex.ok = true; await route.fulfill({ response: r, json: j }); });
     // 卡片：recover 的胶囊
     const cap = await ev(page, (R) => { const c = document.querySelector(R), m = c && c.querySelector('.mdl'); if (!m) return null; const cm = m.querySelector('.cm'), t = c.querySelector('.title'), mn = m.querySelector('.mn');
       return { shown: !m.hidden && m.offsetWidth > 0, first: !!cm && m.firstElementChild === cm, cmText: cm ? cm.textContent : null, seen: [...m.querySelectorAll('span')].filter((x) => getComputedStyle(x).display !== 'none').map((x) => x.textContent).join(''),
