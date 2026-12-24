@@ -1117,8 +1117,11 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&
 let fileSink = null;                      // md() 渲染这一段正文时在这里收下认出的本机路径，渲染完看里面有几张图（见 md()）
 function inline(s) {
   const codes = [], files = [], links = [];
-  const link = (t, u) => { links.push([t, u]); return '\u0003' + (links.length - 1) + '\u0003'; };
-  const file = (t, p) => { if (fileSink) fileSink.push(p); files.push([t, p]); return '\u0002' + (files.length - 1) + '\u0002'; };
+  s = s.replace(/[\u0001-\u0004]/g, '');      // 先清理一遍
+  // 地址用原文
+  const raw = (u) => u.replace(/\u0002(\d+)\u0002/g, (m, i) => (files[+i] ? '[' + files[+i][0] + '](' + files[+i][1] + ')' : '')).replace(/\u0001(\d+)\u0001/g, (m, i) => (+i in codes ? '`' + codes[+i] + '`' : '')).replace(/[\u0001-\u0004]/g, '');
+  const link = (t, u) => { links.push([t, raw(u)]); return '\u0003' + (links.length - 1) + '\u0003'; };
+  const file = (t, p) => { p = raw(p); if (fileSink) fileSink.push(p); files.push([t, p]); return '\u0002' + (files.length - 1) + '\u0002'; };
   s = s.replace(/`([^`\n]+)`/g, (m, c) => { codes.push(c); return '\u0001' + (codes.length - 1) + '\u0001'; });
   s = s.replace(/\[([^\]\n]+)\]\(<?((?:\/|~\/)[^)>\n]*)>?\)/g, (m, t, p) => file(t, p));
   s = s.replace(/\[([^\]\n]+)\]\(<?(file:\/\/[^\s)>]+)>?\)/g, (m, t, u) => file(t, fromFileUrl(u)));
@@ -1140,7 +1143,7 @@ function inline(s) {
 const FILE_URL_RE = /file:\/\/(?:localhost)?\/[^\s<>"'`）」』】》，。、；！？*]+/g;
 const PATH_RE = /(^|[\s(（「『【“:：，,*])((?:~|\/Users\/[^\/\s]+)\/[^\s<>"'`）」』】》，。、；！？*]*)/g;
 const trimPath = (p) => { const m = p.match(/[.,;:!?)\]]+$/); return m ? [p.slice(0, -m[0].length), m[0]] : [p, '']; };
-const fromFileUrl = (u) => { try { return decodeURIComponent(u.replace(/^file:\/\/(localhost)?/i, '')); } catch (e) { return u.replace(/^file:\/\/(localhost)?/i, ''); } };
+const fromFileUrl = (u) => { const p = u.replace(/^file:\/\/(localhost)?/i, '').replace(/%0[1-4]/g, '%EF%BF%BD'); try { return decodeURIComponent(p); } catch (e) { return p; } };
 const tilde = (p) => (HOME && p.startsWith(HOME + '/') ? '~' + p.slice(HOME.length) : p);
 // 网址只认 ASCII 里合法的字符，碰到中文、空格就断；结尾的标点和没配对的右括号还给正文
 const URL_RE = /https?:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g;
