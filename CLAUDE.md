@@ -31,6 +31,14 @@ package.json - 只有测试用的 playwright-core；服务和界面本身零依�
 ## 状态从哪来
 
 服务每 1.2 秒读一遍 `~/.claude/sessions/<pid>.json`（状态 idle / busy / shell / waiting）和对话记录的新增部分。
+
+有变化就推（12/26）：`watchReg()` 用 `fs.watch` 盯着会话登记的文件夹，哪个窗口换了状态就马上扫一遍（两次至少隔 250 毫秒）；`noteRev()` 比出墙上有要紧的变化（多了少了窗口、状态、交付、停住、等你选、你说了新的话、启动中的弹框），放行界面挂着的 `GET /api/wait?r=<上次的号>`，界面马上来拉 `/api/state?v=`。
+
+- 推的只是「有变化，来拉」，不带内容。1.2 秒和 1.5 秒那两拍都还在，盯不上、断线、老服务没有这个接口时，只是慢回原来的样子。
+- 它正在干什么（`note`、`steps`）不推；登记文件没了（窗口退出）不提前扫，「进程退出」按时间判。
+- 刚歇下、最后一句话还没落盘时先不推，每 250 毫秒再看，最多等 3 秒，免得卡片先闪一下「空闲」。
+- 手机（远程）没有这条，照旧定时拉。标签页藏起来时不挂：浏览器一个地址最多 6 条连接。
+- Codex、Droid、Antigravity 没有会话登记，照旧靠 1.2 秒那一拍。
 `apply()` 把记录压成状态；`alertOf()` 回答「要不要你跟进」，结果放在会话的 `alert` 字段里。界面的 `view()` 只读这个字段。
 
 | alert.kind | 记录里的依据 | 卡片右上角 |
@@ -338,6 +346,7 @@ node test/projects.test.mjs              # 分组规则 30 项，不到 1 秒；
 node test/suggest.test.mjs               # 输入框预判的解析 28 项，不到 1 秒；--mutants 跑 8 个改坏版
 node test/limits.test.mjs                # 订阅额度的解析和状态栏取数脚本 37 项，不到 2 秒；--mutants 跑 16 个改坏版
 node test/route.test.mjs                 # 新窗口的档位 52 项，不到 1 秒；--mutants 跑 13 个改坏版
+node test/push.test.mjs                  # 有变化就推 9 项，约 40 秒；可给另一份 server.mjs 的路径做改坏对照
 node test/state.test.mjs                 # 服务端 156 项，约 200 秒
 node test/mutants.mjs                    # 86 个改坏版，每个都必须让上面的测试变红，约 30 分钟；`node test/mutants.mjs 名字,名字` 只跑这几个
 node test/state.test.mjs --ui &          # 搭好场景并保持
