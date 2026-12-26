@@ -2370,8 +2370,9 @@ async function limitPinSeg() {
       const src = await ev(page, () => fetch(location.href).then((x) => x.text()).then((t) => ({ main: t.includes('claude:main'), alt: t.includes('claude:alt'), len: t.length })));
       ok(src && src.len > 10000 && !src.main && !src.alt, tag + '：ui.html 里没有 claude:main、claude:alt 这两个写死的账号 id', JSON.stringify(src));
       // 真轮询：夹具服务出的 limits.pin
-      await sleep(1600);
-      const real = await ev(page, () => {
+      const real = await ev(page, async () => {
+        while (polling) await new Promise((r) => setTimeout(r, 20));      // 主动拉一拍、等它画完再看：上面的假额度还画在顶栏上，只等固定的 1.6 秒时，慢机器上那一拍（隔 1.5 秒）还没回来
+        await poll();
         const pin = last && last.limits ? last.limits.pin : undefined, chips = [...document.querySelectorAll('#limits .lq')];
         return { pin, ids: chips.map((c) => c.dataset.lq), shown: chips.filter((c) => c.offsetWidth > 0).map((c) => c.dataset.lq) };
       });
