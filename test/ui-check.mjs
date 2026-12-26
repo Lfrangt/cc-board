@@ -3011,6 +3011,21 @@ async function glassSeg() {
   }, sid);
   const count = (s, t) => s.split(t).length - 1;
 
+  for (const mode of ['wall', 'flow']) { // 卡片在动的那一下停掉模糊（只剩不透明的底），停稳后回来；不动的时候一直是玻璃
+    const { ctx, page, errs } = await open({ mode });
+    const r = await page.evaluate(async (mode) => {
+      const bar = document.querySelector('header.bar'), bf = () => getComputedStyle(bar).backdropFilter, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      while (polling) await wait(20); clearTimeout(pollT); await wait(700);
+      const rest = bf(); paint(last); const still = bf();                     // 重画一遍、没有卡挪位置
+      if (mode === 'flow') step(cur === order[order.length - 1] ? -1 : 1);
+      else { const el = order.map((id) => cards.get(id).el).find((e) => e.isConnected && e.getBoundingClientRect().height > 0 && e.getBoundingClientRect().top < innerHeight); const m = wallRects();
+        for (const [id, c] of cards) if (c.el === el) { const x = m.get(id), q = x.r; m.set(id, { ...x, r: new DOMRect(q.left, q.top + 80, q.width, q.height) }); } flipFrom(m); }
+      const moving = bf(), solid = !/rgba|\/ 0?\./.test(getComputedStyle(bar).backgroundColor); await wait(900);
+      return { rest, still, moving, solid, after: bf() };
+    }, mode);
+    ok(/blur/.test(r.rest) && /blur/.test(r.still) && r.moving === 'none' && r.solid && /blur/.test(r.after), 'glass：' + (mode === 'wall' ? '墙' : '封面') + '上卡片在动的那一下顶栏不模糊、底不透明，停稳后模糊回来；没有卡挪位置时不动它', JSON.stringify(r));
+    ok(!errs.length, 'glass：这一段没有控制台错误（' + mode + '）', errs.join(' | ')); await ctx.close();
+  }
   { // 深色、封面：四样玻璃；在跑的最前卡换成歌词
     const { ctx, page, errs, G } = await open({ scheme: 'dark' });
     ok(await front(page, RUN), 'glass：run（在跑）翻到最前面'); await sleep(900);

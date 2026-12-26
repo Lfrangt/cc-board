@@ -790,6 +790,10 @@ body.org main:has(#org.map){overflow:hidden}
 .bar,.pager,body.flow .card .reply .fld{background:var(--g-fill)}
 #newDlg{background:var(--g-fill-2)}
 .bar::before,.pager::before,body.flow .card .reply .fld::before,#newDlg::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;background:var(--g-rim);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+/* 卡片在动的那一下（glide()，约半秒）先停掉模糊：玻璃下面的东西一动，每一帧都要重新糊一遍。底换成静止时看到的同一个颜色（不透明），停稳后模糊再回来 */
+html.gliding :is(.bar,.pager,body.flow .card .reply .fld){-webkit-backdrop-filter:none;backdrop-filter:none}
+html.gliding :is(.bar,.pager){background:color-mix(in srgb,var(--surface) 72%,var(--bg))}
+html.gliding body.flow .card .reply .fld{background:var(--surface)}
 /* 顶栏：墙上的卡从它下面滚过去（墙的格子高度本来就按 --bar-h 扣，上边距补回同样多，第一屏的位置不变）；底边一根细线 */
 .bar{border-bottom-color:var(--line-g)}
 body.wall main{inset:0;padding-top:calc(var(--bar-h) + var(--gap));scroll-padding-top:calc(var(--bar-h) + var(--gap))}
@@ -1742,6 +1746,7 @@ function layout() {
     const cc = cards.get(id), el = cc.el, d = i - i0, ad = Math.abs(d), sg = Math.sign(d), back = el.dataset.back === '1';
     el.classList.toggle('side', d !== 0);
     const sc = d === 0 ? 1 : s1 * [1, 0.84, 0.7][Math.min(ad, 3) - 1], x = d === 0 ? 0 : sg * (x1 + (ad - 1) * cw * s1 * 0.2);
+    if (el._fd !== undefined && el._fd !== d && Math.min(ad, Math.abs(el._fd)) <= 3 && !calm.matches) glide(560);     // 看得见的那几张换了格子
     const blur = ad >= 2 ? (back ? 3 : 1.5) : 0;      // 紧挨着的那两张不糊：要一眼读得出标题
     const pd = el._fd; el._fd = d;                     // 上一次排在第几格（相对当时最前那张）
     if (pd !== undefined && Math.abs(pd) > 3 && ad <= 3 && !calm.matches) {
@@ -1852,6 +1857,9 @@ const ICON_FOLD = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="
 // 墙上的动画：换位置、换列从旧位置滑过去；新出现的（新会话、筛选放出来的）淡入。用 Web Animations，不碰内联样式，
 // 所以 layout() 每次清内联样式不会把它打断（以前用内联 transform 做，这一步会把动画清掉，从没真动起来过）。
 let wallBefore = null;
+// 卡片开始动：给 <html> 挂 gliding，停稳后摘掉；动的途中又来一次就往后延
+let glideT = 0;
+function glide(ms) { document.documentElement.classList.add('gliding'); clearTimeout(glideT); glideT = setTimeout(() => document.documentElement.classList.remove('gliding'), ms); }
 // 一张卡现在在哪、看不看得见：{ r: 位置, on: 有没有一部分落在它所在的列（或整页）露出来的那块里 }。列里滚出去的卡 on = false；
 // 不画的（收起的列里、display:none）返回 null。不用 offsetParent 判断「画没画」：WebKit 里改过 DOM 之后每读一次约 1 ms（11/17 实测 71 张卡 88 ms），宽高为 0 一样认得出
 function seen(el, clips) {
@@ -1880,10 +1888,10 @@ function flipFrom(before) {
   }
   for (const [el, b, a] of jobs) {
     if (!a.on && !(b && b.on)) continue;
-    if (!b || !b.on) { el.animate([{ opacity: 0, transform: 'translateY(14px) scale(.965)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' }); continue; }
+    if (!b || !b.on) { glide(500); el.animate([{ opacity: 0, transform: 'translateY(14px) scale(.965)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' }); continue; }
     const dx = b.r.left - a.r.left, dy = b.r.top - a.r.top, sx = b.r.width / (a.r.width || 1);
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01) continue;
-    el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ')', transformOrigin: '0 0' }, { transform: 'none', transformOrigin: '0 0' }], { duration: 460, easing: 'cubic-bezier(.2,.9,.25,1)' });
+    glide(500); el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ')', transformOrigin: '0 0' }, { transform: 'none', transformOrigin: '0 0' }], { duration: 460, easing: 'cubic-bezier(.2,.9,.25,1)' });
   }
 }
 function dropCols(stage) { for (const [k, col] of gcols) { col.el.remove(); gcols.delete(k); } document.body.classList.remove('cols'); }
