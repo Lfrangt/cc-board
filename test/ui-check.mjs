@@ -18,6 +18,7 @@
  *        UI_ONLY=canvas 单跑时 Chromium、WebKit 都跑（CV_ENGINES 可改），整套里只跑 Chromium；CV_HTML 换整页做改坏对照；截图放 <OUT>/canvas/。
  *        glassSeg() 验玻璃（11/27 乙「只加材质」）：顶栏（封面、墙）、封面回话框、底下那排点、新任务弹窗算出来的 backdrop-filter 不是 none、有受光边；在跑的最前卡是歌词（1 / 0.58 / 0.5、最近 7 条），在跑的卡都不写「第 N 步」、还要多久在卡头、
  *        没有进度条、减弱动态效果时歌词行没有过渡、待审阅和退到旁边的卡照旧；UI_ONLY=glass 单跑，GL_HTML 换整页做红阶段与改坏对照；截图放 <OUT>/glass-*.png。
+ *        pushSeg() 验「有变化就推」：/api/wait 回来就拉、标签页藏起来不挂、老服务没有这个接口退回定时拉；UI_ONLY=push 单跑，PU_HTML 换整页做改坏对照。
  *        只读页面 + 点「先不管」和筛选，不往任何会话里发话；新段的发送与自动续跑请求拦在浏览器里。真应用是 Safari 内核，这里测的是 Chrome 内核。
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
@@ -2370,8 +2371,9 @@ async function limitPinSeg() {
       const src = await ev(page, () => fetch(location.href).then((x) => x.text()).then((t) => ({ main: t.includes('claude:main'), alt: t.includes('claude:alt'), len: t.length })));
       ok(src && src.len > 10000 && !src.main && !src.alt, tag + '：ui.html 里没有 claude:main、claude:alt 这两个写死的账号 id', JSON.stringify(src));
       // 真轮询：夹具服务出的 limits.pin
-      await sleep(1600);
-      const real = await ev(page, () => {
+      const real = await ev(page, async () => {
+        while (polling) await new Promise((r) => setTimeout(r, 20));      // 主动拉一拍、等它画完再看：上面的假额度还画在顶栏上，只等固定的 1.6 秒时，慢机器上那一拍（隔 1.5 秒）还没回来
+        await poll();
         const pin = last && last.limits ? last.limits.pin : undefined, chips = [...document.querySelectorAll('#limits .lq')];
         return { pin, ids: chips.map((c) => c.dataset.lq), shown: chips.filter((c) => c.offsetWidth > 0).map((c) => c.dataset.lq) };
       });
@@ -2960,6 +2962,31 @@ async function diffSeg() {
   }
 }
 
+// 有变化就推（12/26）：/api/wait 回来就马上拉；服务没有这个接口、标签页藏起来时，退回原来的定时拉
+async function pushSeg() {
+  console.log('\n[有变化就推 · push]');
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } }), page = await ctx.newPage(), errs = [], st = [], wt = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  let n = 1, gone = false, held = null;
+  page.on('request', (q) => { const p = new URL(q.url()).pathname; if (p === '/api/state') st.push(Date.now()); if (p === '/api/wait') wt.push(Date.now()); });
+  await page.route('**/api/wait*', (route) => { if (gone) return route.fulfill({ status: 404, json: { error: 'not found' } }); const r = new URL(route.request().url()).searchParams.get('r');
+    if (r !== 'x.' + n) return route.fulfill({ json: { r: 'x.' + n } }); held = route; });
+  if (process.env.PU_HTML) { const html = fs.readFileSync(process.env.PU_HTML, 'utf8').replace('__TOKEN__', new URL(FX.url).searchParams.get('k'));
+    await page.route((u) => u.pathname === '/', async (route) => { const r = await route.fetch(); await route.fulfill({ response: r, body: html, contentType: 'text/html; charset=utf-8' }); }); }
+  await page.goto(FX.url + '&lang=zh'); await page.waitForSelector('.card'); await sleep(1500);
+  const late = [];
+  for (let i = 0; i < 5 && held; i++) { await sleep(250 + i * 110); const h = held, t = Date.now(), k = st.length; held = null; n++; await h.fulfill({ json: { r: 'x.' + n } });
+    for (let j = 0; j < 40 && st.length === k; j++) await sleep(25); late.push(st.length > k ? st[k] - t : 9999); }
+  ok(late.length === 5 && Math.max(...late) < 250, '服务说有变化：每次 0.25 秒内就来拉，不等 1.5 秒那一拍', late.join(' / ') + ' ms');
+  const hide = (v) => page.evaluate((v) => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => v }); document.dispatchEvent(new Event('visibilitychange')); }, v);
+  await hide(true); await sleep(300); const w0 = wt.length; await sleep(1500); const w1 = wt.length, s1 = st.length, tb = Date.now(); await hide(false); await sleep(400);
+  ok(w1 === w0 && wt.length === w1 + 1 && st.length > s1 && st[s1] - tb < 250, '标签页藏起来：不挂着；回来马上拉一次、重新挂上一个', JSON.stringify({ hidden: w1 - w0, back: wt.length - w1, pull: st[s1] - tb }));
+  gone = true; if (held) { const h = held; held = null; await h.fulfill({ status: 404, json: {} }).catch(() => {}); } const w2 = wt.length, s2 = st.length; await sleep(4200);
+  ok(wt.length - w2 <= 1 && st.length - s2 >= 2 && st.length - s2 <= 4, '服务没有 /api/wait（老版本）：照旧每 1.5 秒拉，也不连着去撞', JSON.stringify({ wait: wt.length - w2, state: st.length - s2 }));
+  ok(!errs.length, '有变化就推：页面没有报错', errs.join(' | '));
+  await ctx.close();
+}
+
 // ── 玻璃 · 乙「只加材质」（11/27）：UI_ONLY=glass；GL_HTML 换整页做红阶段 / 改坏对照 ──
 // 玻璃只给浮在内容上的控件：顶栏（封面、墙）、封面卡片里的回话框（.reply .fld）、底下那排点（.pager）、新任务弹窗；底、卡片、卡片的墨线照旧。
 // 封面最前面那张在跑的卡（run）正文换成歌词式进展：页面内存里每个窗口最近 7 条不同的 tool / note，最新一行 1、上一行 0.58、再往上 0.5；
@@ -3011,6 +3038,21 @@ async function glassSeg() {
   }, sid);
   const count = (s, t) => s.split(t).length - 1;
 
+  for (const mode of ['wall', 'flow']) { // 卡片在动的那一下停掉模糊（只剩不透明的底），停稳后回来；不动的时候一直是玻璃
+    const { ctx, page, errs } = await open({ mode });
+    const r = await page.evaluate(async (mode) => {
+      const bar = document.querySelector('header.bar'), bf = () => getComputedStyle(bar).backdropFilter, wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      while (polling) await wait(20); clearTimeout(pollT); await wait(700);
+      const rest = bf(); paint(last); const still = bf();                     // 重画一遍、没有卡挪位置
+      if (mode === 'flow') step(cur === order[order.length - 1] ? -1 : 1);
+      else { const el = order.map((id) => cards.get(id).el).find((e) => e.isConnected && e.getBoundingClientRect().height > 0 && e.getBoundingClientRect().top < innerHeight); const m = wallRects();
+        for (const [id, c] of cards) if (c.el === el) { const x = m.get(id), q = x.r; m.set(id, { ...x, r: new DOMRect(q.left, q.top + 80, q.width, q.height) }); } flipFrom(m); }
+      const moving = bf(), solid = !/rgba|\/ 0?\./.test(getComputedStyle(bar).backgroundColor); await wait(900);
+      return { rest, still, moving, solid, after: bf() };
+    }, mode);
+    ok(/blur/.test(r.rest) && /blur/.test(r.still) && r.moving === 'none' && r.solid && /blur/.test(r.after), 'glass：' + (mode === 'wall' ? '墙' : '封面') + '上卡片在动的那一下顶栏不模糊、底不透明，停稳后模糊回来；没有卡挪位置时不动它', JSON.stringify(r));
+    ok(!errs.length, 'glass：这一段没有控制台错误（' + mode + '）', errs.join(' | ')); await ctx.close();
+  }
   { // 深色、封面：四样玻璃；在跑的最前卡换成歌词
     const { ctx, page, errs, G } = await open({ scheme: 'dark' });
     ok(await front(page, RUN), 'glass：run（在跑）翻到最前面'); await sleep(900);
@@ -3088,6 +3130,7 @@ async function glassSeg() {
   }
 }
 try {
+  if (process.env.UI_ONLY === 'push') { await pushSeg(); console.log('\n（UI_ONLY=push：只跑了「有变化就推」这一段，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'glass') { await glassSeg(); console.log('\n（UI_ONLY=glass：只跑了「玻璃 · 歌词式进展」这一段，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'diff') { await diffSeg(); console.log('\n（UI_ONLY=diff：只跑逐笔改动，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'eta') { await etaSeg(); console.log('\n（UI_ONLY=eta：只跑了「预计交付」这一段，不是整套）'); throw ONLY_DONE; }
@@ -4619,6 +4662,7 @@ try {
   await remotePreviewCheck();   // 远程预览（C1 / C1.1）：远程模式里点路径、/rp/ 取文件、图集、拒绝只提示
   await updateSeg();
   await diffSeg();
+  await pushSeg();         // 有变化就推（12/26）
   await glassSeg();        // 玻璃 · 歌词式进展（11/27 乙「只加材质」）
   await deltaCheck();      // 只回变过的（拉数据瘦身）：会真的归档一个夹具会话，所以放在最后
 } catch (e) { if (e !== ONLY_DONE) throw e; } finally { await browser.close(); }

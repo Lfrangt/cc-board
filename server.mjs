@@ -19,6 +19,7 @@
  *        /api/crash 的 restore 让 restoreLoop 一个一个接回（看负载、每个隔一阵、总管 / 负责人先），/api/state 的 crash 给界面画横幅。
  *        归档的会话由 purgeSessionTmp 清它在 /tmp/claude-<uid> 下的临时目录：删掉的当场清，留着的归档满 3 天清。
  *        suggestLoop 每 2.5 秒读一遍空闲 tmux 会话的屏幕（capture-pane -e，只读），交给 suggest.mjs 取灰字建议和「下一步 1/2/3」，挂在 /api/state 的 suggest 字段上；它们不进对话记录。
+ *        有变化就推（12/26）：watchReg() 盯着会话登记的文件夹，状态一换马上扫一遍，不等 1.2 秒那一拍；noteRev() 比出墙上有要紧的变化就放行 GET /api/wait（界面挂在上面等），界面马上来拉。定时那一拍都还在，盯不上时照旧。
  *        limitsLoop 每 30 秒让 limits.mjs 汇总一遍各订阅的周额度（Codex 读它的记录，只在 codex 打开时；Claude 读状态栏取数脚本存在 <数据目录>/limits 的文件），挂在 /api/state 的 limits 字段上，顶栏右上角显示；Claude 条目带上 config.json accounts 里登记的名字（name），和新任务的账号下拉同名。
  *        limits 里还有 gemini：Gemini API 预付余额的估算（<数据目录>/limits/gemini-balance.json 人读的锚点 − config.json geminiLedgers 账本里锚点之后的花费），没有锚点就是 null。
  *        /api/new 先过 route.mjs：开窗口的一方（比如总指挥窗口）声明档位 heavy / standard / light，服务翻成 --model / --effort 再交给 newSession，写错的档位拦下、不开窗口；不声明档位就沿用 settings.json 的默认（界面「新任务 → 默认」走这条）。声明了档位的，应答带 route，日志记一行 route。
@@ -4071,6 +4072,7 @@ let pending = [];
 async function slowLoop() {
   try { await refreshTerms(); } catch {}
   try { await refreshPanes(); await resolvePanes(); pending = await pendingLaunches(); await refreshWaitScreens(); } catch {}
+  noteRev();                                        // 启动中的卡弹了框：窗格 4 秒才看一遍，看到了就推
   noteRoles(orgSafe());                             // 界面没开着时也记着各窗口的职级：一起退出时按它排接回的先后
   setTimeout(slowLoop, 4000);
 }
@@ -4090,9 +4092,71 @@ function limitsLoop() {
   try { LIMITS.gemini = geminiLimits(LIMITS_DIR, Date.now(), { ledgers: CONFIG.geminiLedgers }); } catch (e) { console.error('limits gemini', e); LIMITS.gemini = null; }
   setTimeout(limitsLoop, LIMITS_MS);
 }
-function fastLoop() {
+function scanNow() {
   try { scanSessions(); } catch (e) { console.error('scan', e); }
+  noteRev();
+}
+function fastLoop() {
+  watchReg(); scanNow();
   setTimeout(fastLoop, 1200);
+}
+
+// ───────────── 有变化就推（12/26）─────────────
+// 原来卡片要等「服务 1.2 秒扫一遍 + 界面 1.5 秒拉一次」才动，最坏约 2.7 秒。现在盯着会话登记的文件夹：哪个窗口换了状态，马上扫一遍，
+// 再放行界面挂着的 GET /api/wait。推的只是「有变化，来拉」，内容照旧走 /api/state?v=，所以推丢了也只是退回原来的定时拉。
+// 登记文件没了（窗口退出）不提前扫：判「进程退出」「一起退出」按时间算，留给原来那一拍。
+const PUSH_GAP = 250, PUSH_SETTLE = 40, WAIT_MS = Number(process.env.CCBOARD_WAIT_MS) || 25000, WAIT_MAX = 32;   // 两次提前扫至少隔 250 毫秒：一群窗口一起换状态时不连着扫
+const regSeen = new Map();     // 登记文件名 → 上次读到的「会话 状态」：只有这两样变了才值得提前扫，文件里别的字段重写不算
+let regWatch = null, regDir = '', kickT = null, kickAt = 0;
+function watchReg() {
+  let id = ''; try { const d = fs.statSync(SESS_DIR); id = d.ino + ':' + d.birthtimeMs; } catch {}      // 删了重建的可能拿到同一个 inode 号，所以带上建的时间
+  if (regWatch && id === regDir) return;
+  if (regWatch) { regWatch.close(); regWatch = null; }                          // 文件夹被删了重建：换一个盯
+  if (!id) return;
+  try { regWatch = fs.watch(SESS_DIR, { persistent: false }, (ev, f) => regChanged(f)); regDir = id; } catch { regWatch = null; return; }   // 盯不上：照旧每 1.2 秒扫
+  regWatch.on('error', () => { try { regWatch.close(); } catch {} regWatch = null; });
+}
+function regChanged(f) {
+  if (f && !/^\d+\.json$/.test(f)) return;
+  if (f) {
+    let k; try { const d = JSON.parse(fs.readFileSync(path.join(SESS_DIR, f), 'utf8')); k = d.sessionId + ' ' + d.status; } catch (e) { if (e.code === 'ENOENT') regSeen.delete(f); return; }   // 写到一半：写完还会再来一次
+    if (regSeen.get(f) === k) return;
+    regSeen.set(f, k);
+  }
+  kickScan(PUSH_SETTLE);
+}
+function kickScan(ms) {
+  if (kickT) return;
+  kickT = setTimeout(() => { kickT = null; kickAt = Date.now(); scanNow(); }, Math.max(ms, kickAt + PUSH_GAP - Date.now()));
+}
+// 墙上「要紧的变化」：多了少了窗口、换状态、交付了、停住了、要你选、你说了新的话、启动中的卡和它的弹框。它正在干什么（note、steps）一直在变，不推，等界面自己那一拍
+const REV_BOOT = crypto.randomBytes(4).toString('hex');
+let revSeq = 0, revSig = new Map(), revPend = '';
+const waiters = new Set();
+const revNow = () => REV_BOOT + '.' + revSeq;
+function noteRev() {
+  const now = Date.now(), next = new Map(); let changed = false, late = false;
+  for (const s of sessions) {
+    let k = JSON.stringify([s.status, s.done, s.resultAt, s.promptAt, s.title, s.alert && s.alert.key, !!s.ask]);
+    // 刚歇下、最后一句话还没落盘：这时推，卡片会先闪一下「空闲」再变成交付。先不推，隔一会儿再扫；3 秒还没有就照推（和 alertOf 的 3 秒同一条线）
+    if (s.status === 'idle' && !s.done && !s.halt && (s.note || s.steps) && now - (s.statusAt || 0) < 3000 && revSig.has(s.sid)) { k = revSig.get(s.sid); late = true; }
+    if (revSig.get(s.sid) !== k) changed = true;
+    next.set(s.sid, k);
+  }
+  const pend = JSON.stringify(pending.map((x) => [x.name, x.dialog || null]));
+  if (next.size !== revSig.size || pend !== revPend) changed = true;
+  revSig = next; revPend = pend;
+  if (late) kickScan(PUSH_GAP);
+  if (!changed) return;
+  revSeq++; for (const w of [...waiters]) w();
+}
+// 界面带着上次的号来等：号已经旧了马上回，不然挂到有变化或满 25 秒。只在本机（远程的白名单里没有它，手机照旧定时拉）
+function waitRev(req, res, r) {
+  if (r !== revNow() || waiters.size >= WAIT_MAX) return reply(res, 200, { r: revNow() });
+  const end = () => { clearTimeout(t); waiters.delete(end); if (!res.destroyed) reply(res, 200, { r: revNow() }); };
+  const t = setTimeout(end, WAIT_MS);
+  waiters.add(end);
+  res.on('close', () => { clearTimeout(t); waiters.delete(end); });
 }
 
 // ───────────── HTTP ─────────────
@@ -4214,6 +4278,7 @@ const handle = async (req, res, via) => {
       if (u.searchParams.has('v')) return reply(res, 200, stateSince(out, u.searchParams.get('v')));   // 界面：只回变过的（见 stateSince）
       return reply(res, 200, out);
     }
+    if (req.method === 'GET' && u.pathname === '/api/wait') return waitRev(req, res, u.searchParams.get('r') || '');   // 界面挂着等「有变化」（见「有变化就推」）
     if (req.method === 'GET' && u.pathname === '/api/archive') {
       const items = Object.values(archive.items).sort((a, b) => b.archivedAt - a.archivedAt)
         .map((x) => ({ sid: x.sid, title: x.title, cwd: x.cwd, prompt: x.prompt, resultAt: x.resultAt, archivedAt: x.archivedAt, state: x.state, note: x.note || null, why: x.why || null, auto: x.auto === true }));

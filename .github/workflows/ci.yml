@@ -28,6 +28,7 @@ jobs:
       - run: node test/judge.test.mjs
       - run: node test/org.test.mjs
       - run: node test/app-shell.test.mjs
+      - run: node test/push.test.mjs   # 会话换状态马上推给界面：macOS 的 fs.watch 走 FSEvents，和 Linux 不一样，要在这里真跑
       - run: node test/state.test.mjs
 
   ui:

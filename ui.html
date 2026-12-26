@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
- [INPUT]: 依赖 server.mjs 的 /api/state（每 1.5 秒轮询）和 /api/* 操作接口；依赖原生外壳的 ccb 消息通道（Dock 角标、拖窗口），没有外壳时静默
+ [INPUT]: 依赖 server.mjs 的 /api/state（每 1.5 秒轮询；/api/wait 说有变化就马上拉）和 /api/* 操作接口；依赖原生外壳的 ccb 消息通道（Dock 角标、拖窗口），没有外壳时静默
  [OUTPUT]: 提供总控台的全部界面：封面 / 墙 / 架构三个视图、卡片、回话框、新任务、归档、干净的对话；window.ccbNew / ccbBlank 给原生菜单调用
  [POS]: 单文件界面，没有构建步骤。一个会话算什么状态只在 view() 一处判断，排位、左上角的状态标志、顶栏计数、底下的点和 Dock 角标都从它来；
         「为什么停了」由服务端的 alert 给，「交付了什么、要不要你回」由服务端的 digest 给；这里只负责显示，记「先不管」（ccb_ack）和「审完了 / 先放着」（ccb_done）。看一眼、点开都不改状态。
@@ -790,6 +790,10 @@ body.org main:has(#org.map){overflow:hidden}
 .bar,.pager,body.flow .card .reply .fld{background:var(--g-fill)}
 #newDlg{background:var(--g-fill-2)}
 .bar::before,.pager::before,body.flow .card .reply .fld::before,#newDlg::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;background:var(--g-rim);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+/* 卡片在动的那一下（glide()，约半秒）先停掉模糊：玻璃下面的东西一动，每一帧都要重新糊一遍。底换成静止时看到的同一个颜色（不透明），停稳后模糊再回来 */
+html.gliding :is(.bar,.pager,body.flow .card .reply .fld){-webkit-backdrop-filter:none;backdrop-filter:none}
+html.gliding :is(.bar,.pager){background:color-mix(in srgb,var(--surface) 72%,var(--bg))}
+html.gliding body.flow .card .reply .fld{background:var(--surface)}
 /* 顶栏：墙上的卡从它下面滚过去（墙的格子高度本来就按 --bar-h 扣，上边距补回同样多，第一屏的位置不变）；底边一根细线 */
 .bar{border-bottom-color:var(--line-g)}
 body.wall main{inset:0;padding-top:calc(var(--bar-h) + var(--gap));scroll-padding-top:calc(var(--bar-h) + var(--gap))}
@@ -1742,6 +1746,7 @@ function layout() {
     const cc = cards.get(id), el = cc.el, d = i - i0, ad = Math.abs(d), sg = Math.sign(d), back = el.dataset.back === '1';
     el.classList.toggle('side', d !== 0);
     const sc = d === 0 ? 1 : s1 * [1, 0.84, 0.7][Math.min(ad, 3) - 1], x = d === 0 ? 0 : sg * (x1 + (ad - 1) * cw * s1 * 0.2);
+    if (el._fd !== undefined && el._fd !== d && Math.min(ad, Math.abs(el._fd)) <= 3 && !calm.matches) glide(560);     // 看得见的那几张换了格子
     const blur = ad >= 2 ? (back ? 3 : 1.5) : 0;      // 紧挨着的那两张不糊：要一眼读得出标题
     const pd = el._fd; el._fd = d;                     // 上一次排在第几格（相对当时最前那张）
     if (pd !== undefined && Math.abs(pd) > 3 && ad <= 3 && !calm.matches) {
@@ -1852,6 +1857,9 @@ const ICON_FOLD = '<svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="
 // 墙上的动画：换位置、换列从旧位置滑过去；新出现的（新会话、筛选放出来的）淡入。用 Web Animations，不碰内联样式，
 // 所以 layout() 每次清内联样式不会把它打断（以前用内联 transform 做，这一步会把动画清掉，从没真动起来过）。
 let wallBefore = null;
+// 卡片开始动：给 <html> 挂 gliding，停稳后摘掉；动的途中又来一次就往后延
+let glideT = 0;
+function glide(ms) { document.documentElement.classList.add('gliding'); clearTimeout(glideT); glideT = setTimeout(() => document.documentElement.classList.remove('gliding'), ms); }
 // 一张卡现在在哪、看不看得见：{ r: 位置, on: 有没有一部分落在它所在的列（或整页）露出来的那块里 }。列里滚出去的卡 on = false；
 // 不画的（收起的列里、display:none）返回 null。不用 offsetParent 判断「画没画」：WebKit 里改过 DOM 之后每读一次约 1 ms（11/17 实测 71 张卡 88 ms），宽高为 0 一样认得出
 function seen(el, clips) {
@@ -1880,10 +1888,10 @@ function flipFrom(before) {
   }
   for (const [el, b, a] of jobs) {
     if (!a.on && !(b && b.on)) continue;
-    if (!b || !b.on) { el.animate([{ opacity: 0, transform: 'translateY(14px) scale(.965)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' }); continue; }
+    if (!b || !b.on) { glide(500); el.animate([{ opacity: 0, transform: 'translateY(14px) scale(.965)' }, { opacity: 1, transform: 'none' }], { duration: 420, easing: 'cubic-bezier(.2,.8,.2,1)' }); continue; }
     const dx = b.r.left - a.r.left, dy = b.r.top - a.r.top, sx = b.r.width / (a.r.width || 1);
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01) continue;
-    el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ')', transformOrigin: '0 0' }, { transform: 'none', transformOrigin: '0 0' }], { duration: 460, easing: 'cubic-bezier(.2,.9,.25,1)' });
+    glide(500); el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px) scale(' + sx + ')', transformOrigin: '0 0' }, { transform: 'none', transformOrigin: '0 0' }], { duration: 460, easing: 'cubic-bezier(.2,.9,.25,1)' });
   }
 }
 function dropCols(stage) { for (const [k, col] of gcols) { col.el.remove(); gcols.delete(k); } document.body.classList.remove('cols'); }
@@ -2289,7 +2297,7 @@ $('#crash').addEventListener('click', async (e) => {
   if (!r.ok) { b.disabled = false; toast(r.error || '没成功'); }
   crashK = ''; refresh();
 });
-let pollT, polling = false, synced = null, sv = null, heldNotices = [];   // sv：拼好的上一份状态，带服务给的版本号 v；heldNotices：拼不上那一拍带来的提示（服务已经取走了，整份里不会再有）
+let pollT, polling = false, pollAgain = false, synced = null, sv = null, heldNotices = [];   // sv：拼好的上一份状态，带服务给的版本号 v；heldNotices：拼不上那一拍带来的提示（服务已经取走了，整份里不会再有）
 // 带版本号拉，服务只回变过的（server.mjs 的 stateSince）：changed 换上、gone 拿掉、ids 定先后、q 是在跑的会话多久没动静，
 // 别的字段有就换。整份（full、或者老服务不认 v）原样用。拼不上（版本号对不上、ids 里有没见过的）回 null，马上要一次整份
 function mergeState(prev, d) {
@@ -2320,9 +2328,26 @@ async function poll() {
       if (boot !== synced) { synced = boot; syncDone(done); }     // 页面第一次轮询成功、服务换了一台（重启后 processed 是空的）都把本机的全发一遍：手机页面不跟着 build.sh update 重载，不重发的话 Mac 上就看不到手机点过的
     }
   } catch (e) { $('#hint').textContent = T('总控台服务没应答'); }
+  if (pollAgain) { pollAgain = false; again = true; }
   polling = false; pollT = setTimeout(poll, again ? 60 : document.hidden ? 4000 : 1500);
 }
 const refresh = () => { clearTimeout(pollT); pollT = setTimeout(poll, 60); };
+// 有变化就推（12/26）：挂一个 /api/wait 在服务那边，它回来就是「有变化」，马上拉，不等 1.5 秒那一拍。定时拉照旧，等不到（老服务、断线）只是慢回原来的样子。
+// 只在本机、看得见的时候挂：浏览器一个地址最多 6 条连接，藏着的标签页都挂着会把别的请求堵住。
+let waitCtl = null, waitRev = null;
+async function waitPush() {
+  if (!K || waitCtl || document.hidden) return;
+  const ctl = waitCtl = new AbortController(), t0 = Date.now(); let pause = 0;
+  try {
+    const res = await fetch('/api/wait?r=' + encodeURIComponent(waitRev || ''), { headers: HDR, signal: ctl.signal }); if (!res.ok) throw 0;
+    const { r } = await res.json(); if (!r) throw 0;
+    if (r === waitRev) pause = Date.now() - t0 < 1000 ? 5000 : 0;      // 马上回来又没变化：挂的人太多，歇一会儿
+    else { if (waitRev) { if (polling) pollAgain = true; else poll(); } waitRev = r; }
+  } catch (e) { pause = 5000; }
+  if (waitCtl !== ctl) return;           // 藏起来又回来：已经另挂了一个，这个作废
+  waitCtl = null; setTimeout(waitPush, pause);
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) { if (waitCtl) waitCtl.abort(); } else { if (!polling) poll(); waitCtl = null; waitPush(); } });
 
 // ── 菜单 ──
 let menuFor = null;
@@ -3955,7 +3980,7 @@ function setMode(m) {
 }
 window.ccbNew = () => openNew();
 localizeStatic(); setRows(rows); setBy(groupBy); setMode(mode);
-poll();
+poll(); waitPush();
 </script>
 </body>
 </html>
