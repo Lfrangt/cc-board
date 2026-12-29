@@ -31,11 +31,11 @@ jobs:
       - run: node test/judge.test.mjs
       - run: node test/org.test.mjs
       - run: node test/preview.test.mjs
-      - run: node test/qr.test.mjs   # 用 macOS Vision 解码临时生成的二维码
       - run: node test/remote.test.mjs
       - run: node test/app-shell.test.mjs
       - run: node test/tabclose.test.mjs   # 私有 tmux 和假终端，不碰 Ghostty
       - run: node test/state.test.mjs
+      - run: node test/qr.test.mjs   # 用 macOS Vision 解码临时生成的二维码
 
   ui:
     runs-on: macos-latest

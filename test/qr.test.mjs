@@ -161,6 +161,7 @@ const rows = String(dec.stdout || '').trim().split('\n').filter(Boolean);
 if (dec.status !== 0 || rows.length !== files.length) envBad('Vision 解码器没给全结果（退出码 ' + dec.status + '，' + rows.length + ' / ' + files.length + ' 行）' + String(dec.stderr || '').slice(0, 200));
 for (const r of rows) {
   const [i, count, ver, ecl, mask, b64] = r.split('\t');
+  if (!/^\d+$/.test(i) || !files[Number(i)]) envBad('Vision 解码器多打了一行认不出的：' + JSON.stringify(r.slice(0, 300)));
   if (count === 'err') envBad('Vision 读图报错：第 ' + i + ' 张');
   Object.assign(files[Number(i)], { found: Number(count), ver: Number(ver), ecl, mask: Number(mask), got: b64 === '-' ? null : Buffer.from(b64, 'base64').toString('utf8') });
 }
