@@ -28,6 +28,7 @@ jobs:
       - run: node test/judge.test.mjs
       - run: node test/org.test.mjs
       - run: node test/app-shell.test.mjs
+      - run: node test/new-session.test.mjs
       - run: node test/state.test.mjs
 
   ui:

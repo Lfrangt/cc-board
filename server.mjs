@@ -12,6 +12,7 @@
  *        它把每个会话压成四样：你问了什么 / 它在干嘛 / 它交付了什么 / 它为什么停了（alertOf 是「要不要你跟进」的唯一判断处）。
  *        读记录时把每次工具调用交给 noteTool 记证据，每轮用 classify 给会话、启动中、进程退出的卡片都标上 project。
  *        在某一列列头开的新任务，tmux 名 → 那一列记在 pins.json，classify 拿它当提示分；开工前的「信任这个文件夹」由 autoTrust 替他点（config 打开就点，开在哪个文件夹都一样）。
+ *        /api/new 省略 cwd 就用 config 的 newSessionCwd；默认目录里的任务附上按 projectRoot 和 newSessionNoteLanguage 生成的说明。
  *        digest() 从每次交付里取一句结论和要你做的事；中英文状态标记（如【待跟进】或 [Needs you]）优先于正文判断。
  *        换了端口、数据目录或主目录就自认是试验场：不碰 Ghostty（「去终端」只记一行 focus … dry）、不发系统通知。
  *        watchGone 判「一起退出」（10 秒内 ≥ 3 个窗口的进程没了、不是总控台自己停的）：连闲着的一起记成 lost（同一个 crash 编号），当场写 <数据目录>/crash/<时间>/ 快照；
@@ -235,9 +236,24 @@ function parseReviewBatch(v) {
   console.log(`config ${CONFIG_FILE}：reviewBatchSec 不用（要是 1–600 的整数秒），【待审阅】推送照默认 ${REVIEW_BATCH_DEF} 秒合批`);
   return REVIEW_BATCH_DEF;
 }
+const NEW_SESSION_DEFAULTS = { newSessionCwd: '~', projectRoot: '~/Projects', newSessionNoteLanguage: 'zh' };
+function parseNewSessionConfig(c) {
+  const out = { ...NEW_SESSION_DEFAULTS };
+  for (const k of ['newSessionCwd', 'projectRoot']) {
+    if (!(k in c)) continue;
+    const v = c[k];
+    if (typeof v !== 'string' || !/^(?:\/|~(?:\/|$))/.test(v) || /[<>\0\r\n]/.test(v)) throw new Error(k + ' 要是绝对路径（或 ~ / ~/ 开头）');
+    out[k] = v;
+  }
+  if ('newSessionNoteLanguage' in c) {
+    if (c.newSessionNoteLanguage !== 'zh' && c.newSessionNoteLanguage !== 'en') throw new Error('newSessionNoteLanguage 要是 zh 或 en');
+    out.newSessionNoteLanguage = c.newSessionNoteLanguage;
+  }
+  return out;
+}
 let CONFIG_OK = false;                  // 启动时 config.json 整份用上了没有。没用上（没有、坏了、某个键写错）就一直用默认值，自动续跑重读也不会把它打开（见 autoConf）
 const CONFIG = (() => {
-  const def = { autoTrust: false, codex: false, droid: false, antigravity: false, autoTidy: false, tidyJudge: false, accounts: [], defaultAccount: '', judgeAccount: '', gemini: '', geminiLedgers: [], limitsPin: null, accountFallback: null, voiceHotwords: [], org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf(), reviewBatchSec: REVIEW_BATCH_DEF };
+  const def = { ...NEW_SESSION_DEFAULTS, autoTrust: false, codex: false, droid: false, antigravity: false, autoTidy: false, tidyJudge: false, accounts: [], defaultAccount: '', judgeAccount: '', gemini: '', geminiLedgers: [], limitsPin: null, accountFallback: null, voiceHotwords: [], org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf(), reviewBatchSec: REVIEW_BATCH_DEF };
   let raw; try { raw = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch { console.log(`config ${CONFIG_FILE}：没有这个文件，用默认值`); return def; }
   try {
     const c = JSON.parse(raw);
@@ -260,10 +276,11 @@ const CONFIG = (() => {
     const update = parseUpdateConf(c);                 // updateCheck / autoUpdate 不是布尔就抛：整份不用，和 autoTrust 这些键一样
     const org = parseOrg(c.org);
     const auto = parseAutoConfig(c.autoContinue);
+    const newSessionConfig = parseNewSessionConfig(c);
     const r = useRules({ projects: c.projects, neutral: c.neutral, roots: c.roots });
     CONFIG_OK = true;
     console.log(`config ${CONFIG_FILE}：${r.list.length} 个项目，autoTrust=${c.autoTrust === true}，codex=${c.codex === true}，droid=${c.droid === true}，antigravity=${c.antigravity === true}，autoTidy=${c.autoTidy === true}，tidyJudge=${c.tidyJudge === true}，accounts=${accounts.length}，defaultAccount=${defaultAccount || '无'}，judgeAccount=${judgeAccount || '跟 defaultAccount'}，gemini=${gemini ? '开' : '无'}，geminiLedgers=${geminiLedgers.length}，accountFallback=${fbr.fb ? `${fbr.fb.to}@${fbr.fb.at}%` : '无'}，limitsPin=${lp.pin ? lp.pin.length : '默认'}，voiceHotwords=${vh.list.length}，org.chief=${org.chief || '无'}，org.seats=${Object.keys(org.seats).length}${org.seatsBad ? `（丢掉 ${org.seatsBad} 条写错的）` : ''}，autoContinue=${auto.on ? `on(周<${auto.weekMax}% 5h<${auto.fiveMax}% 连续≤${auto.maxRun})` : 'off'}`);   // 检查新版本是开是关另有一行 update …（见下面 updater）
-    return { autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, gemini, geminiLedgers, accountFallback: fbr.fb, voiceHotwords: vh.list, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns), limitsPin: lp.pin, reviewBatchSec: parseReviewBatch(c.reviewBatchSec) };   // remote / apns / limitsPin / reviewBatchSec 写错各自关闭（回默认），不抛
+    return { ...newSessionConfig, autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, gemini, geminiLedgers, accountFallback: fbr.fb, voiceHotwords: vh.list, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns), limitsPin: lp.pin, reviewBatchSec: parseReviewBatch(c.reviewBatchSec) };   // remote / apns / limitsPin / reviewBatchSec 写错各自关闭（回默认），不抛
   } catch (e) { useRules(); console.log(`config ${CONFIG_FILE}：读不了（${e.message}），用默认值`); return def; }
 })();
 
@@ -1517,7 +1534,7 @@ function readAgyTap(name) { try { return JSON.parse(fs.readFileSync(agyTapFile(n
 function dropAgyFiles(name) { if (READONLY) return; for (const f of [agyTapFile(name), agySetFile(name)]) try { fs.unlinkSync(f); } catch {} }
 const agyOfSid = (sid) => Object.keys(agys).find((k) => agys[k].cid === sid) || null;
 const isAgySid = (sid) => !!sid && (!!agyOfSid(sid) || archive.items[sid]?.provider === 'antigravity' || allSessions.some((x) => x.sid === sid && x.provider === 'antigravity'));
-// 开在主目录的（界面新任务都是 ~）：改开在 ~/Projects。agy 的信任名单里只有 ~/Projects（主目录会先弹「信任这个文件夹吗」），它也不认 FOLDER_NOTE 那种附注
+// 开在主目录的：改开在 ~/Projects。agy 的信任名单里只有 ~/Projects（主目录会先弹「信任这个文件夹吗」），它也不认 FOLDER_NOTE 那种附注
 const agyDir = (dir) => (sameDir(dir, HOME) && fs.existsSync(path.join(HOME, 'Projects')) ? path.join(HOME, 'Projects') : dir);
 // 他的话：USER_INPUT 里 <USER_REQUEST> 那段。模型的话：PLANNER_RESPONSE / ASK_QUESTION 的正文；别的 MODEL 步骤（改文件、跑命令……）各算一步。
 // 一轮的交付 = 这一轮最后一段模型的话，到 tap 报回 idle 才算（agySessions 里收）。step_index 只认往前走的：记录在 CHECKPOINT 会整份重写，重读不重复算
@@ -3810,11 +3827,6 @@ function orgSafe() {           // 架构视图出错不能把整个 /api/state �
   try { return orgView(); } catch (e) { if (Date.now() - orgErrAt > 60000) { orgErrAt = Date.now(); console.error('org', e); } return { chief: null, gen: null, nodes: {} }; }
 }
 
-function pinNote(p) {          // 换掉 FOLDER_NOTE：项目他已经指了，不用它再猜
-  const where = p.key.startsWith('dir:') ? '项目文件夹是 ~/Projects 下以「' + p.name + '」开头的那个' : '先查记忆和 ~/Projects 下的文件夹，找到这个项目的文件夹';
-  return '\n\n<system-reminder>这条任务是在总控台「' + p.name + '」那一列里新建的，属于「' + p.name + '」这个项目。工作目录是主目录。' + where + '，在那里做，不要问放在哪。不要把工程文件直接放在主目录。</system-reminder>';
-}
-
 // ───────────── 开工前的「信任这个文件夹」：替他点 ─────────────
 // Khalil 11/13：「新建的时候还要点一下那个 Trust……我感觉这个多余，直接帮我点了呀」。
 // 主目录的信任 Claude Code 不存（~/.claude.json 里主目录一直是 false），所以每开一个都问，默认光标还停在「No, exit」。
@@ -3888,14 +3900,34 @@ async function autoTrustDroid(name) {
   return { ok: false, why: n ? 'still-dialog' : 'timeout' };
 }
 const SAFE_ARG = /^[\w.\-:\[\]\/]{1,64}$/;
-// 新任务不问「放哪个文件夹」（Khalil 11/12：「我也懒得去管……你就应该自己很聪明的去找应该在哪个项目文件夹，甚至新开一个文件夹」）。
-// 会话一律开在主目录：共用的记忆和规矩只有在这里才读得到，它靠这些才找得对项目。再附下面这一段让它自己定文件夹；
-// 包在 system-reminder 里，cleanPrompt 会把它滤掉，卡片上「你」那一行只显示他说的话。
-const FOLDER_NOTE = '\n\n<system-reminder>这条任务是从总控台新建的，工作目录是主目录。用户没有指定文件夹，也不想被问放在哪里。请自己判断它属于哪个现有项目（先查记忆和 ~/Projects 下的文件夹），在那个项目的文件夹里做；是全新的东西就在 ~/Projects 下新建一个文件夹。不要把工程文件直接放在主目录。</system-reminder>';
 const sameDir = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; } };
+const expandHome = (p) => p.replace(/^~(?=$|\/)/, () => HOME);
+const NEW_SESSION_DIR = expandHome(CONFIG.newSessionCwd);
+const EN_FOLDER_NOTE = CONFIG.newSessionNoteLanguage === 'en';
+const NOTE_CWD = sameDir(NEW_SESSION_DIR, HOME) ? (EN_FOLDER_NOTE ? 'your home directory' : '主目录') : JSON.stringify(CONFIG.newSessionCwd);
+const NOTE_ROOT = !EN_FOLDER_NOTE && CONFIG.projectRoot === '~/Projects' ? CONFIG.projectRoot : JSON.stringify(CONFIG.projectRoot);
+// cleanPrompt() strips the reminder from transcripts, so it does not become the user's prompt or project evidence.
+const folderReminder = (note) => '\n\n<system-reminder>' + note + '</system-reminder>';
+const FOLDER_NOTE = folderReminder(EN_FOLDER_NOTE
+  ? `This task was created in cc-board. The working directory is ${NOTE_CWD}. The user did not choose a project folder and does not want to be asked. Check memory and find the existing project folder under ${NOTE_ROOT}, then work there. For a new project, create a folder under ${NOTE_ROOT}. Do not put project files directly in ${NOTE_CWD}.`
+  : `这条任务是从总控台新建的，工作目录是${NOTE_CWD}。用户没有指定文件夹，也不想被问放在哪里。请自己判断它属于哪个现有项目（先查记忆和 ${NOTE_ROOT} 下的文件夹），在那个项目的文件夹里做；是全新的东西就在 ${NOTE_ROOT} 下新建一个文件夹。不要把工程文件直接放在${NOTE_CWD}。`);
+function pinNote(p) {
+  const dir = p.key.startsWith('dir:');
+  if (EN_FOLDER_NOTE) {
+    const name = JSON.stringify(p.name);
+    const where = dir ? `Use the folder under ${NOTE_ROOT} whose name starts with ${name}.` : `Check memory and find this project's folder under ${NOTE_ROOT}.`;
+    return folderReminder(`This task was created in the ${name} column in cc-board and belongs to that project. The working directory is ${NOTE_CWD}. ${where} Work there without asking where to put it. Do not put project files directly in ${NOTE_CWD}.`);
+  }
+  const where = dir ? `项目文件夹是 ${NOTE_ROOT} 下以「${p.name}」开头的那个` : `先查记忆和 ${NOTE_ROOT} 下的文件夹，找到这个项目的文件夹`;
+  return folderReminder(`这条任务是在总控台「${p.name}」那一列里新建的，属于「${p.name}」这个项目。工作目录是${NOTE_CWD}。${where}，在那里做，不要问放在哪。不要把工程文件直接放在${NOTE_CWD}。`);
+}
+function withFolderNote(text, dir, pin) {
+  if (text && sameDir(dir, NEW_SESSION_DIR)) text += pin ? pinNote(pin) : FOLDER_NOTE;
+  return text;
+}
 async function newSession(prompt, cwd, opt = {}) {
   await acctWait();
-  let dir = String(cwd || '~').trim().replace(/^~(?=$|\/)/, HOME);
+  let dir = cwd ? expandHome(String(cwd).trim()) : NEW_SESSION_DIR;
   if (!path.isAbsolute(dir)) dir = path.join(HOME, dir);
   try { if (!fs.statSync(dir).isDirectory()) throw new Error(); } catch { return { ok: false, error: '没有这个文件夹：' + dir }; }
   if (opt.provider === 'droid') return newDroid(prompt, dir, opt);
@@ -3939,7 +3971,7 @@ async function newSession(prompt, cwd, opt = {}) {
   if (files.length) text = (text ? text + '\n\n' : '') + '附件（先看这些文件再开始）：\n' + files.join('\n');
   const shown = text;                                 // 卡片上显示的那一份，不带下面附的那段
   const pin = opt.project ? pinnable(opt.project.key, opt.project.name) : null;   // 在哪一列的列头开的；核不过就当右上角开的
-  if (text && sameDir(dir, HOME)) text += pin ? pinNote(pin) : FOLDER_NOTE;   // 明确指定了别的文件夹（界面上已经没有这一格，接口还认）就不附
+  text = withFolderNote(text, dir, pin);
   let name = newName(), cl = null, gemMk = null;
   const nm = provider === 'claude' && await claudeHasName() ? pickName(dir) : null;   // ListAgents 里的名字：同样写法、现在没人用的（Codex 没有这个名字；claude 不认 --name 也没有，S2）
   const args = ['-x', '160', '-y', '48', '-c', dir];                // openSession 在它自己那台 tmux 上 new-session -d -s <名字> 加上这些
@@ -3992,7 +4024,7 @@ async function newDroid(prompt, dir, opt) {
   if (files.length) text = (text ? text + '\n\n' : '') + '附件（先看这些文件再开始）：\n' + files.join('\n');
   const shown = text;
   const pin = opt.project ? pinnable(opt.project.key, opt.project.name) : null;
-  if (text && sameDir(dir, HOME)) text += pin ? pinNote(pin) : FOLDER_NOTE;
+  text = withFolderNote(text, dir, pin);
   const name = newName(), at = Date.now();
   const settings = pk.model || pk.effort ? path.join(DROID_SET_DIR, name + '.json') : null;
   if (settings) try { writeDroidSettings(settings, pk); } catch (e) { return { ok: false, error: '写不了 Droid 的设置文件：' + (e.code || e.message) }; }
@@ -4421,7 +4453,7 @@ const handle = async (req, res, via) => {
         if (!CONFIG.antigravity) return reply(res, 200, { ok: false, error: 'Antigravity 没有打开（config.json 的 antigravity）' });
         const human = !!req.headers.origin || !!rem, bad = agyReject(body, human, agyModels && agyModels.ids);
         if (bad) { console.log(`agy ${new Date().toISOString()} - reject ${human ? 'param' : 'not-human'}`); return reply(res, 200, { ok: false, error: bad }); }
-        const r = await newSession(String(body.prompt || ''), String(body.cwd || '~'), { provider: 'antigravity', model: body.model || '', human, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null });
+        const r = await newSession(String(body.prompt || ''), body.cwd, { provider: 'antigravity', model: body.model || '', human, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null });
         if (r.ok) await refreshPanes();
         return reply(res, 200, r);
       }
@@ -4438,7 +4470,7 @@ const handle = async (req, res, via) => {
         if (!bf.ok) { console.log(`brief ${new Date().toISOString()} - reject missing=${bf.missing.join(',') || '-'} problems=${bf.problems.length}`); return reply(res, 200, bf); }
         prompt = bf.text + (prompt.trim() ? '\n\n' + prompt.trim() : '');
       }
-      const r = await newSession(prompt, String(body.cwd || '~'), { provider: body.provider, model: rt.model, effort: rt.effort, account: body.account, fromUi: !!req.headers.origin, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null, codeMode: body.codeMode === true, ...(body.provider === 'droid' ? { auto: body.auto } : {}) });
+      const r = await newSession(prompt, body.cwd, { provider: body.provider, model: rt.model, effort: rt.effort, account: body.account, fromUi: !!req.headers.origin, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null, codeMode: body.codeMode === true, ...(body.provider === 'droid' ? { auto: body.auto } : {}) });
       if (r.ok) { await refreshPanes(); if (rt.tier) console.log(`route ${new Date().toISOString()} ${r.name} ${rt.tier} ${body.provider === 'codex' ? 'codex' : 'claude'} ${rt.model || '-'} ${rt.effort}`); if (withBrief) console.log(`brief ${new Date().toISOString()} ${r.name} ok`); }
       if (r.ok && withBrief) r.brief = true;               // 带了派活单才带 brief: true；没带的应答和以前一样
       if (r.ok && who) {

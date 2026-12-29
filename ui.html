@@ -21,7 +21,7 @@
         所以取回话框零件一律经 el._rp，不从卡片里查。预览的来源卡由 fromSid() 在点路径时记下（previewSid）。
         ⌘Z 和提示条共用最近一次 6 秒内的审完了 / 先放着撤销；有字的输入框保留原生撤销。ccb_last 按会话存成功发出的上一句，空回话框按 ↑ 经 fillDraft 取回。
         回话框上的预判只读服务端的 suggest 字段（服务从终端屏幕读来的灰字建议和「下一步 1/2/3」）：灰字 Tab 收下，三条点一下或按数字键，都只是填进输入框当草稿，不自己发。
-        新任务有两个入口：右上角（⌘N）和墙上每个列头的「＋ 新任务」；后者把那一列记在 newIn，goNew 带着它交给服务，新卡落进那一列。
+        新任务有两个入口：右上角（⌘N）和墙上每个列头的「＋ 新任务」；后者把那一列记在 newIn，goNew 带着它交给服务，新卡落进那一列。新任务和 ⌘T 都让服务选起始目录。
         按项目分组只读服务端的 project 字段：setGroups() 定每张卡的组（封面里组太多时小组并进「其他」，墙上不并），byProject() 排先后，placeWall() 把墙排成一个项目一列，layout() 给封面的点加组名。
         墙上「全部」把不要你管的卡收成 34 px 窄条（stripOf）；workGrace() 只给本页见过在跑的卡从看到停下的那一拍起 2 秒宽限，计数仍用真实状态；opened 记手动展开，新的交付清掉它。ccb_strip='off' 在载入时关闭窄条和宽限。
         墙上每列几格由 allot() 定：拖两列之间的分隔条（.gsplit，pointer 事件 → dragPaint() 跟手、endDrag() 吸附）记下的格数（ccb_span）先拿，其余照 lanes() 分，放不下的列挤成窄条（.squeezed，点一下 peek 先让它一格）。~/Projects/ccboard-launch-film 逐字读取本文件的样式表和 i18n 字典。
@@ -2685,10 +2685,10 @@ function openNew(proj) {
   $('#nPrompt').placeholder = T(newIn ? NEW_TIP_IN : NEW_TIP);
   setCm(false); fillNew(); $('#nMsg').textContent = T('⌘ 回车开工'); $('#nMsg').style.color = ''; $('#newDlg').showModal(); $('#nPrompt').focus(); }
 async function goNew() {
-  const prompt = $('#nPrompt').value.trim(), cwd = '~';      // 不问放哪个文件夹：都开在主目录，服务会让它自己找项目文件夹
+  const prompt = $('#nPrompt').value.trim();
   keepPick(); $('#nGo').disabled = true; let r; const nFiles = newHold.atts.length;
   const dm = pick.provider === 'droid' ? { ...(pick.model.droid ? { model: pick.model.droid } : {}), ...(pick.effort.droid ? { effort: pick.effort.droid } : {}) } : null;   // Droid：没选的不带（不带 = 和以前一样的命令行）
-  try { const files = await uploadAtts(newHold.atts); r = await api('/api/new', dm ? { prompt, cwd, files, project: newIn, provider: 'droid', ...dm } : { prompt, cwd, files, project: newIn, provider: pick.provider, model: pick.model[pick.provider] || '', effort: gemPick() ? '' : pick.effort[pick.provider] || '', account: pick.provider === 'claude' && !gemPick() ? $('#nAcct').value || '' : '', ...(pick.provider === 'claude' ? { codeMode: cmOn() } : {}) }); }
+  try { const files = await uploadAtts(newHold.atts); r = await api('/api/new', dm ? { prompt, files, project: newIn, provider: 'droid', ...dm } : { prompt, files, project: newIn, provider: pick.provider, model: pick.model[pick.provider] || '', effort: gemPick() ? '' : pick.effort[pick.provider] || '', account: pick.provider === 'claude' && !gemPick() ? $('#nAcct').value || '' : '', ...(pick.provider === 'claude' ? { codeMode: cmOn() } : {}) }); }
   catch (e) { r = { ok: false, error: e && /附件|MB/.test(e.message || '') ? e.message : '总控台服务没应答' }; }
   $('#nGo').disabled = false;
   if (r.ok) { $('#nPrompt').value = ''; saveDraft(NEW_DRAFT, ''); newHold.atts = []; drawAtts(newHold, $('#nAtts')); $('#newDlg').close(); if (!prompt && !nFiles) focusNew = r.name; refresh(); if (fellText(r)) toast(fellText(r), { ms: 6000 }); } else { $('#nMsg').textContent = T(r.error || '没开起来'); $('#nMsg').style.color = 'var(--danger)'; }
@@ -2707,7 +2707,7 @@ async function openBlank() {
   const mm0 = (pick.model || {})[pv] || '', mm = pv === 'claude' && /^gemini-/.test(mm0) && !(((P.claude || {}).geminiModels) || []).includes(mm0) ? '' : mm0;   // 只对 claude（Antigravity 的模型名也是 gemini- 开头）
   const dp = P.droid || {}, dm0 = pv === 'droid' ? (dp.models || []).includes(mm0) ? mm0 : '' : '', de0 = pv === 'droid' ? (pick.effort || {}).droid || '' : '';
   const dBody = pv === 'droid' ? { ...(dm0 ? { model: dm0 } : {}), ...(de0 && ((dp.effortsByModel || {})[dm0 || dp.defaultModel] || []).includes(de0) ? { effort: de0 } : {}) } : null;   // Droid 记着的模型 / 强度这回不在清单里就不带
-  let r; try { r = await api('/api/new', dBody ? { prompt: '', cwd: '~', provider: 'droid', ...dBody } : { prompt: '', cwd: '~', provider: pv, model: mm, effort: /^gemini-/.test(mm) ? '' : (pick.effort || {})[pv] || '', account: '' }); } catch (e) { r = { ok: false, error: '总控台服务没应答' }; }
+  let r; try { r = await api('/api/new', dBody ? { prompt: '', provider: 'droid', ...dBody } : { prompt: '', provider: pv, model: mm, effort: /^gemini-/.test(mm) ? '' : (pick.effort || {})[pv] || '', account: '' }); } catch (e) { r = { ok: false, error: '总控台服务没应答' }; }
   if (r.ok) { focusNew = r.name; toast(fellText(r) || '新会话启动中'); refresh(); } else toast(r.error || '没开起来');
 }
 window.ccbBlank = openBlank;

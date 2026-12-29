@@ -19,6 +19,7 @@
  *        glassSeg() 验玻璃（11/27 乙「只加材质」）：顶栏（封面、墙）、封面回话框、底下那排点、新任务弹窗算出来的 backdrop-filter 不是 none、有受光边；在跑的最前卡是歌词（1 / 0.58 / 0.5、最近 7 条），在跑的卡都不写「第 N 步」、还要多久在卡头、
  *        没有进度条、减弱动态效果时歌词行没有过渡、待审阅和退到旁边的卡照旧；UI_ONLY=glass 单跑，GL_HTML 换整页做红阶段与改坏对照；截图放 <OUT>/glass-*.png。
  *        只读页面 + 点「先不管」和筛选，不往任何会话里发话；新段的发送与自动续跑请求拦在浏览器里。真应用是 Safari 内核，这里测的是 Chrome 内核。
+ *        拦截新任务和 ⌘T 的 /api/new：不传 cwd，让服务用配置的起始目录；列头新任务照传 project。
  * [PROTOCOL]: Update this header on change, then check CLAUDE.md
  */
 // 用法：先 node test/state.test.mjs --ui &（留着别关），再 node test/ui-check.mjs；重活，多个窗口共用一台机器时外面包一把全机的锁
@@ -3940,7 +3941,7 @@ try {
       await pg.selectOption('#nModel', 'opus'); await pg.selectOption('#nAcct', 'good'); await pg.fill('#nPrompt', '测试'); await pg.click('#nGo'); await sleep(600);
       ok(sent && sent.account === 'good', '新任务：选了「旧号」，发给服务的 account 是 good', JSON.stringify(sent));
       ok(sent && sent.model === 'opus' && sent.provider === 'claude' && sent.effort === 'max' && sent.prompt === '测试', '新任务：选 Opus 再开工，发给服务的就是 opus', JSON.stringify(sent));
-      ok(sent && sent.cwd === '~', '新任务：不带你选的文件夹，一律开在主目录', JSON.stringify(sent));
+      ok(sent && !Object.hasOwn(sent, 'cwd'), '新任务：不传 cwd，由服务取起始目录', JSON.stringify(sent));
       const keptPick = await pg.evaluate(() => JSON.parse(localStorage.getItem('ccb_new')));
       ok(keptPick.model.claude === 'opus' && !('account' in keptPick), '新任务：下次打开还记着 Opus，不记选的号（旧版选过一次就一直记着）', JSON.stringify(keptPick));
       await pg.click('#newBtn'); await sleep(400);
@@ -3951,7 +3952,7 @@ try {
       const fbT = await pg.evaluate(() => ({ on: document.querySelector('#toast').classList.contains('on'), t: document.querySelector('#toast span').textContent }));
       ok(sent && sent.account === '' && fbT.on && fbT.t === '还没存 token 的号周额度用了 96%，这个任务开在了旧号', '新任务：没选号（默认）；服务说默认号到顶、退回了别的号，提示条写明哪个号用了多少、开在了哪个号', JSON.stringify({ sent: sent && sent.account, fbT }));
       fbResp = null; sent = null; await pg.evaluate(() => window.ccbBlank()); await sleep(500);
-      ok(sent && sent.prompt === '' && sent.account === '', '⌘T 开空会话：不带账号，走默认（服务按默认号、到顶才退回）', JSON.stringify(sent));
+      ok(sent && sent.prompt === '' && sent.account === '' && !Object.hasOwn(sent, 'cwd'), '⌘T 开空会话：账号和起始目录都走服务默认', JSON.stringify(sent));
       const fbEn = await pg.evaluate(() => ['主号周额度用了 96%，这个任务开在了朋友号', '主号 5 小时额度用了 97%，这个任务开在了朋友号'].map((s) => { const r = RULES.find(([re]) => re.test(s)); return r ? s.replace(r[0], r[1]) : null; }));
       ok(fbEn[0] === '主号 is at 96% of its weekly limit, so this task opened on 朋友号' && fbEn[1] === '主号 is at 97% of its 5-hour limit, so this task opened on 朋友号', '退回的提示有英文（周、5 小时两种）', JSON.stringify(fbEn));
     } else {
@@ -3977,7 +3978,7 @@ try {
     const dF = await go('.gcol .gnew[data-newin="fretflow"]', '列里开的');
     const titleF = lang === 'zh' ? '新任务 · FretFlow' : 'New task · FretFlow';
     ok(dF.open && dF.title === titleF && (lang === 'zh' ? /就在这个项目里做/.test(dF.ph) : /works in this project/.test(dF.ph)), lang + '：点 FretFlow 列头的按钮，弹窗标题写着「' + titleF + '」，提示说就在这个项目里做', JSON.stringify(dF));
-    ok(sent && sent.prompt === '列里开的' && sent.project && sent.project.key === 'fretflow' && sent.project.name === 'FretFlow' && sent.cwd === '~', lang + '：发给服务的任务带着 FretFlow 这一列，照旧开在主目录', JSON.stringify(sent));
+    ok(sent && sent.prompt === '列里开的' && sent.project && sent.project.key === 'fretflow' && sent.project.name === 'FretFlow' && !Object.hasOwn(sent, 'cwd'), lang + '：任务带着 FretFlow 这一列，由服务取起始目录', JSON.stringify(sent));
     if (lang === 'zh') {
       const dT = await go('#newBtn', '右上角开的');
       ok(dT.title === '新任务' && /放在哪个文件夹它自己定/.test(dT.ph) && sent && sent.project === null, '右上角的「新任务」：标题和提示回到原样，不带任何一列（不会沿用上一次点的列）', JSON.stringify({ dT, project: sent && sent.project }));
