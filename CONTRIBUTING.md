@@ -21,4 +21,4 @@ cc-board is built in the open, mostly by people driving Claude Code sessions. Pe
 
 ## Where to start
 
-Look for issues labelled `good first issue`. The Known limits in the README are a good map: English status tags, more terminals than Ghostty, a universal (Intel) build, an English note for new sessions.
+Look for issues labelled `good first issue`. The Known limits in the README are a good map: English status tags, more terminals than Ghostty, and a universal (Intel) build.

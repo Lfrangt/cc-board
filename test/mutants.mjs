@@ -157,8 +157,8 @@ const MUTANTS = {
   'rehalt-new-key':      ["          if (st.halt && st.halt.kind === h.kind) st.halt.text = h.text; else st.halt = h;", "          st.halt = h;"],
   'interrupt-notifies':  ["      if (n.kind !== 'interrupt') queueAlert(s.title, n.kind, s.sid, n.text);", "      queueAlert(s.title, n.kind, s.sid, n.text);"],
   'shell-counts-as-stopped': ["  if (s.status === 'shell') return null;                               // 它放到后台的活还在跑", "  // 它放到后台的活还在跑"],
-  'no-folder-note':      ["  if (text && sameDir(dir, HOME)) text += pin ? pinNote(pin) : FOLDER_NOTE;", ""],
-  'note-when-folder-given': ["  if (text && sameDir(dir, HOME)) text += pin ? pinNote(pin) : FOLDER_NOTE;", "  if (text) text += pin ? pinNote(pin) : FOLDER_NOTE;"],
+  'no-folder-note':      ["  if (text && sameDir(dir, NEW_SESSION_DIR)) text += pin ? pinNote(pin) : FOLDER_NOTE;", ""],
+  'note-when-folder-given': ["  if (text && sameDir(dir, NEW_SESSION_DIR)) text += pin ? pinNote(pin) : FOLDER_NOTE;", "  if (text) text += pin ? pinNote(pin) : FOLDER_NOTE;"],
   'digest-no-cond':      ["if (DG_COND.test(u) || DG_LATER.test(u) || DG_NONE.test(u)) continue;", "if (DG_NONE.test(u)) continue;"],
   'tag-line-kept':       ["const lines = ti < 0 ? all : all.filter((_, i) => i !== ti);", "const lines = all;"],
   // 英文标签只认代码块外的最后一个非空行（11/23 PR #8 收紧）：拿掉「只看最后一行」、拿掉「跳过代码块」、链接也当标签
@@ -166,7 +166,7 @@ const MUTANTS = {
   'digest-en-fence':     ["else if (!fenced && l.trim()) last = i;", "else if (l.trim()) last = i;"],
   'digest-en-link':      ["\\[(needs you|review|fyi)\\](?!\\()", "\\[(needs you|review|fyi)\\]"],
   'peer-turn-ignored':   ["        if (!st.open) { st.turnBy = 'peer'; st.turnPeer =", "        if (false) { st.turnBy = 'peer'; st.turnPeer ="],
-  'pin-ignored-in-note': ["  if (text && sameDir(dir, HOME)) text += pin ? pinNote(pin) : FOLDER_NOTE;", "  if (text && sameDir(dir, HOME)) text += FOLDER_NOTE;"],
+  'pin-ignored-in-note': ["  if (text && sameDir(dir, NEW_SESSION_DIR)) text += pin ? pinNote(pin) : FOLDER_NOTE;", "  if (text && sameDir(dir, NEW_SESSION_DIR)) text += FOLDER_NOTE;"],
   'pin-trusts-client':   ["  const pin = opt.project ? pinnable(opt.project.key, opt.project.name) : null;", "  const pin = opt.project && opt.project.key ? { key: String(opt.project.key), name: String(opt.project.name) } : null;"],
   'pins-not-saved':      ["  if (pin) { pins[name] = { ...pin, at: Date.now() }; savePins(); }", "  if (pin) { pins[name] = { ...pin, at: Date.now() }; }"],
   'pending-no-pin':      ["project: classify(null, { prompt: x.prompt, cwd: x.cwd, home: HOME, pin: pinOf(x.name) }) }))", "project: classify(null, { prompt: x.prompt, cwd: x.cwd, home: HOME }) }))"],
@@ -177,7 +177,7 @@ const MUTANTS = {
   'codex-new-off':       ["  if (opt.provider === 'codex' && !CONFIG.codex) return { ok: false, error: 'Codex 没有打开（config.json 的 codex）' };\n  const provider", "  const provider"],
   'codex-listed-off':    ["...(CONFIG.codex ? { codex:", "...(true ? { codex:"],
   'codex-pane-pending':  ["    if (agents[pane.name] && !CONFIG.codex) continue;", ""],
-  'config-ignored':      ["    return { autoTrust: c.autoTrust === true, codex: c.codex === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, accountFallback: fbr.fb, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns) };   // remote / apns 写错各自关闭，不抛", "    return def;"],
+  'config-ignored':      ["    return { ...newSessionConfig, autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, gemini, geminiLedgers, accountFallback: fbr.fb, voiceHotwords: vh.list, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns), limitsPin: lp.pin, reviewBatchSec: parseReviewBatch(c.reviewBatchSec) };", "    return def;"],
   'limits-codex-ungated': ['codex: CONFIG.codex ? codexLimits(CODEX_HOME, now) : null', 'codex: codexLimits(CODEX_HOME, now)'],
   'limits-not-in-state': ['sandbox: SANDBOX, limits: LIMITS };', 'sandbox: SANDBOX };'],
   'account-not-wrapped': ['    args.push(...wrapLaunch(acct, opt.codeMode === true ? withCodeMode(cl) : cl));', '    args.push(...(opt.codeMode === true ? withCodeMode(cl) : cl));'],   // 11/17 Code Mode：这一行多了套 /usr/bin/env 那一层，原文跟着改
@@ -209,8 +209,8 @@ const MUTANTS = {
   'suggest-plain-screen': ["['capture-pane', '-p', '-e', '-t', s.tmux]", "['capture-pane', '-p', '-t', s.tmux]"],
   'suggest-stale-kept':  ["  for (const k of [...suggests.keys()]) if (!names.has(k)) suggests.delete(k);", ""],
   // 自动收工（autoTidy）：每一道守卫、每一条线、两个开关，各有一个改坏版
-  'auto-default-on':     ["  const def = { autoTrust: false, codex: false, autoTidy: false, tidyJudge: false, accounts: [], defaultAccount: '', judgeAccount: '', accountFallback: null, org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf() };", "  const def = { autoTrust: false, codex: false, autoTidy: true, tidyJudge: false, accounts: [], defaultAccount: '', judgeAccount: '', accountFallback: null, org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf() };"],
-  'auto-config-ignored': ["    return { autoTrust: c.autoTrust === true, codex: c.codex === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, accountFallback: fbr.fb, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns) };   // remote / apns 写错各自关闭，不抛", "    return { autoTrust: c.autoTrust === true, codex: c.codex === true, autoTidy: false, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, accountFallback: fbr.fb, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns) };   // remote / apns 写错各自关闭，不抛"],
+  'auto-default-on':     ["  const def = { ...NEW_SESSION_DEFAULTS, autoTrust: false, codex: false, droid: false, antigravity: false, autoTidy: false,", "  const def = { ...NEW_SESSION_DEFAULTS, autoTrust: false, codex: false, droid: false, antigravity: false, autoTidy: true,"],
+  'auto-config-ignored': ["    return { ...newSessionConfig, autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: c.autoTidy === true,", "    return { ...newSessionConfig, autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: false,"],
   // 'auto-ignores-focus' 11/17 car5 换成 tidy-archives-watching（他看着时小模型照问，只把「收」推后）
   'auto-acts-in-readonly': ["      if (READONLY) { const k = s.sid + '@' + s.resultAt;", "      if (false) { const k = s.sid + '@' + s.resultAt;"],
   'auto-stale-mark':     ["if (need === 'review' && p && p.at === String(s.resultAt) &&", "if (need === 'review' && p && true &&"],

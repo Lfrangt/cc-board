@@ -20,7 +20,7 @@ limits.mjs - 顶栏右上角的各订阅周额度。Codex 读 `~/.codex` 的 rol
 accounts.mjs - 新任务选账号。config.json 的 `accounts` 登记号，token 在钥匙串 `ccboard-account-<id>`；开会话时包一层 zsh 读出 token、设 `CLAUDE_CODE_OAUTH_TOKEN` 和 `CCBOARD_ACCOUNT` 再 exec claude。server.mjs 引用它，见「新任务」里的「选账号」。
 statusline-tap.mjs - 挂成 Claude Code 状态栏命令（settings.json 的 `statusLine`）的取数脚本：从状态栏 JSON 里只取走 `rate_limits` 存成文件，终端里顺手打一行 `5h 6% · 7d 1%`。和 limits.mjs 放在同一个目录（它 import limits.mjs 来定文件名）。
 preview.mjs - 内置预览的只读文件服务（`startPreview()`）。另一个端口，按随机编号只发一个文件夹里白名单类型的文件。server.mjs 引用它，见「内置预览」一节。
-<数据目录>/config.json - 本机设置（不在仓库里）：项目表、哪些文件夹算证据、自动点信任、Codex、自动收工。见下面「config.json」一节；测试用 test/fixture-config.json。
+<数据目录>/config.json - 本机设置（不在仓库里）：项目表、哪些文件夹算证据、新任务的起始目录和附注、自动点信任、Codex、自动收工。见下面「config.json」一节；测试用 test/fixture-config.json。
 ui.html - 界面。轮询 /api/state，画卡片。
 build.sh - `./build.sh update` 换界面和服务（server.mjs、ui.html、projects.mjs、suggest.mjs、limits.mjs、statusline-tap.mjs、accounts.mjs、route.mjs、preview.mjs）；不带参数是重新编译安装。外壳（app/main.swift）只认 server.mjs 和 ui.html 在不在，不列旁边的文件，所以新增文件不用重新编译。
 README.md、CONTRIBUTING.md、LICENSE - 对外的英文文档和 MIT 许可。README 里写的每一句都要有代码依据。
@@ -204,8 +204,8 @@ Khalil 11/15 11:00 的原话：「给我们总后台加入一个各个账号的 
 ## 新任务
 
 - 不问放哪个文件夹（Khalil 11/12 14:09：「我也懒得去管……你就应该自己很聪明的去找应该在哪个项目文件夹」）。界面上没有这一格。
-- 会话一律开在主目录。他所有窗口都开在这里：共用的记忆（`~/.claude/projects/-Users-khalil/memory/`）和规矩只有在这里才读得到，新会话靠它们才找得对项目。
-- 服务在任务后面附一段 `FOLDER_NOTE`（包在 `<system-reminder>` 里）：自己找对应的项目文件夹，全新的东西在 `~/Projects` 下新建，不要问。`cleanPrompt()` 会滤掉它，卡片上只显示他说的话。空会话和接口上明确给了文件夹的不附。
+- 界面的新任务和 ⌘T 不传 `cwd`，服务从 `newSessionCwd` 取起始目录，默认主目录。接口显式传的 `cwd` 优先。
+- 在默认起始目录开新任务时，服务在任务后面附一段 `FOLDER_NOTE`（包在 `<system-reminder>` 里）：自己在 `projectRoot`（默认 `~/Projects`）下找或新建项目，不要问。附注默认中文，`newSessionNoteLanguage: "en"` 改用英文；从列头开也一样。`cleanPrompt()` 会滤掉它，卡片上只显示他说的话。空会话、开在其他目录的任务不附；Antigravity 还是不附。
 - 模型是下拉菜单（默认 / Fable / Opus / Sonnet / Haiku）。不要改回带输入建议的输入框：里面有字时建议只剩匹配项，他会以为只有一个模型。
 
 ### 新窗口的模型和强度：开窗口的一方只说档位（11/15 khalil-73 [c3e3d5]）
@@ -290,6 +290,9 @@ Khalil 11/13：「新建的时候还要点一下那个 Trust……我感觉这�
 | `projects` | `[{ key, name, dir, word }]`。key 小写字母开头、不能是 other；dir、word 是正则的字符串，不分大小写 | `[]`（没登记的 `~/Projects` 文件夹照样按文件夹名自成一组） |
 | `neutral` | 正则的字符串：哪些文件夹根不算证据 | `^Projects/shared$` |
 | `roots` | 哪些上级文件夹下面的一层算证据，相对主目录写（长的优先，如 `Projects/shared` 和 `Projects` 一起列）。iCloud 云盘根写 `com~apple~CloudDocs`，记成 `iCloud/<名>` | `["Projects", "Desktop"]`（主目录下） |
+| `newSessionCwd` | 新会话的起始目录，绝对路径或 `~` / `~/…`；开会话时检查目录存在 | `"~"` |
+| `projectRoot` | 新任务附注里查找或新建项目的根目录，绝对路径或 `~` / `~/…`；不改 `roots` 的分组规则 | `"~/Projects"` |
+| `newSessionNoteLanguage` | 新任务附注的语言（`zh` / `en`） | `"zh"` |
 | `autoTrust` | 总控台开的 Claude 会话（开在哪个文件夹都算），替他点「Yes, I trust this folder」 | `false` |
 | `codex` | Codex 会话：新任务里的「交给谁」、开 Codex 会话、读以前起的 Codex 会话和记录 | `false` |
 | `accounts` | `[{ id, name }]`：新任务能选的 Claude 号。id 是字母数字开头、40 个字符以内的 `[\w.-]`，不能重复；token 不写在这里，在钥匙串 | `[]`（不显示「账号」） |
@@ -339,6 +342,7 @@ node test/suggest.test.mjs               # 输入框预判的解析 28 项，不
 node test/limits.test.mjs                # 订阅额度的解析和状态栏取数脚本 37 项，不到 2 秒；--mutants 跑 16 个改坏版
 node test/route.test.mjs                 # 新窗口的档位 52 项，不到 1 秒；--mutants 跑 13 个改坏版
 node test/state.test.mjs                 # 服务端 156 项，约 200 秒
+node test/new-session.test.mjs           # 假 Claude 实测新会话启动目录、附注、列头 pin、原有默认值
 node test/mutants.mjs                    # 86 个改坏版，每个都必须让上面的测试变红，约 30 分钟；`node test/mutants.mjs 名字,名字` 只跑这几个
 node test/state.test.mjs --ui &          # 搭好场景并保持
 python3 ~/Projects/shared/fretflow-lock/heavy-lock.py <窗口名> ccboard-ui -- ~/.local/node-v24.21.0-darwin-arm64/bin/node test/ui-check.mjs   # 界面 172 项
