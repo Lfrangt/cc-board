@@ -10,7 +10,7 @@
  *        remotePreviewCheck() 验远程预览（C1 / C1.1）：远程模式点卡片上的路径带 sid 问 /api/remote/preview（浏览器里按服务的应答形状回、/rp/ 从预览端口取真文件并加 CSP 沙盒头），
  *        网页 / 图 / Markdown / 文件夹图集 / 「图集」按钮、拒绝只提示、不在卡片上的路径不发请求；UI_ONLY=rpreview 单跑，RP_HTML 换整页做红阶段与改坏对照。
  *        11/22 修一：PDF 不画、写明显示不了并给下载链接（点了真开始下载）；「指到别处的链接」「点开头的文件夹」两句拒绝的英文。
- *        limitPinSeg() 验顶栏额度收起时钉住哪几条（11/24 ng 车）：界面不写死账号 id、服务给的 limits.pin、老服务退回没标账号那条、「Claude —」一直钉着、琥珀点只看收掉的、中英文提示、本机 ccb_limpin；UI_ONLY=limpin 单跑，PN_HTML 换整页做红阶段与改坏对照。
+ *        limitPinSeg() 验顶栏额度收起时钉住哪几条（11/24 ng 车）：先核真轮询的 limits.pin 和画面，再画夹具额度检查老服务退回没标账号那条、「Claude —」一直钉着、琥珀点只看收掉的、中英文提示、本机 ccb_limpin、界面不写死账号 id；UI_ONLY=limpin 单跑，PN_HTML 换整页做红阶段与改坏对照。
  *        额度那一排 11/24 起默认收起：老的段默认 ccb_limoff=false（展开），照旧核每一格；只有 limitPinSeg 看默认收起的样子。
  *        wallStripSeg() 独立核窄条、要你筛选、展开与回话、自动续跑、2 秒宽限（含两拍相隔 1.3 秒）和重复绘制；UI_ONLY=strip / ST_HTML 支持红阶段与改坏对照。老的段默认 ccb_strip='off'，保留整格断言。
  *        canvasSeg() 验画布（11/24 canvas 车，从 ui-workbench/canvas-preview/check/check.mjs 移来，B 的项删掉）：文件夹摆成 A 全景、推近只有它能点、Esc 两级（网页里经 ESC_HOOK / 外层）、← → 0、拖动、ctrl + 滚轮、
@@ -2329,6 +2329,13 @@ async function limitPinSeg() {
     {
       const { ctx, page, errs } = await open({ mode: 'flow', lang: 'zh', w: 1520 });
       const tag = 'zh 1520 px';
+      // 首次画出卡片时额度也已画好。先核真轮询的画面，免得读到 paintP 留下的假额度。
+      const real = await ev(page, () => {
+        const pin = last && last.limits ? last.limits.pin : undefined, chips = [...document.querySelectorAll('#limits .lq')];
+        return { pin, ids: chips.map((c) => c.dataset.lq), shown: chips.filter((c) => c.offsetWidth > 0).map((c) => c.dataset.lq) };
+      });
+      ok(real && Array.isArray(real.pin) && real.ids.length > 0, tag + '：夹具服务的 /api/state 带 limits.pin（数组）', JSON.stringify(real));
+      ok(real && Array.isArray(real.pin) && JSON.stringify(real.shown) === JSON.stringify(real.ids.filter((id) => real.pin.includes(id) || id === 'claude:none')), tag + '：真轮询画出来的：收起时露出的正好是 limits.pin 里有的那几格', JSON.stringify(real));
       // 没点过：默认收起
       let r = await paintP(page, { claude: ['anon'], codex: true });
       ok(r.off && r.exp === 'false' && r.btn && r.title === '展开全部额度', tag + '：没点过「额度」：默认收起，按钮在、提示「展开全部额度」', JSON.stringify(r));
@@ -2369,14 +2376,6 @@ async function limitPinSeg() {
       // 页面源码里不写死任何账号 id
       const src = await ev(page, () => fetch(location.href).then((x) => x.text()).then((t) => ({ main: t.includes('claude:main'), alt: t.includes('claude:alt'), len: t.length })));
       ok(src && src.len > 10000 && !src.main && !src.alt, tag + '：ui.html 里没有 claude:main、claude:alt 这两个写死的账号 id', JSON.stringify(src));
-      // 真轮询：夹具服务出的 limits.pin
-      await sleep(1600);
-      const real = await ev(page, () => {
-        const pin = last && last.limits ? last.limits.pin : undefined, chips = [...document.querySelectorAll('#limits .lq')];
-        return { pin, ids: chips.map((c) => c.dataset.lq), shown: chips.filter((c) => c.offsetWidth > 0).map((c) => c.dataset.lq) };
-      });
-      ok(real && Array.isArray(real.pin) && real.ids.length > 0, tag + '：夹具服务的 /api/state 带 limits.pin（数组）', JSON.stringify(real));
-      ok(real && Array.isArray(real.pin) && JSON.stringify(real.shown) === JSON.stringify(real.ids.filter((id) => real.pin.includes(id) || id === 'claude:none')), tag + '：真轮询画出来的：收起时露出的正好是 limits.pin 里有的那几格', JSON.stringify(real));
       ok(errs.length === 0, tag + '（额度钉住）：页面没报错', JSON.stringify(errs));
       await ctx.close();
     }
