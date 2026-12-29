@@ -19,7 +19,7 @@ const TMP = path.join(HERE, '.tmp', 'qr-' + process.pid);
 const finish = (code) => { fs.rmSync(TMP, { recursive: true, force: true }); process.exit(code); };
 const envBad = (why) => { console.log('环境不对：' + why); finish(2); };
 
-// ── 独立的解码器：Vision。每张图一行：序号 \t 找到几个 \t 版本 \t 纠错级别 \t 掩码 \t 内容的 base64（没解出内容是 -） ──
+// ── 独立的解码器：Vision。系统框架会往 stdout 插话（虚拟机里粘在第一行前面），所以每张图另起一行、以 QR 开头：序号 \t 找到几个 \t 版本 \t 纠错级别 \t 掩码 \t 内容的 base64（没解出内容是 -） ──
 const SWIFT = `import Foundation
 import Vision
 import CoreImage
@@ -40,7 +40,7 @@ for (i, p) in CommandLine.arguments.dropFirst().enumerated() {
       if let s = o.payloadStringValue { out[5] = Data(s.utf8).base64EncodedString() }
     }
   } catch { out[1] = "err" }
-  print(out.joined(separator: "\\t"))
+  print("\\nQR\\t" + out.joined(separator: "\\t"))
 }
 `;
 function buildDecoder() {
@@ -157,10 +157,11 @@ add('zh', '四字节字符', '配对 📱✅ 好了');
 const files = [];
 for (const [i, c] of cases.entries()) if (c.m && c.m.modules) { c.file = path.join(TMP, 'c' + i + '.png'); fs.writeFileSync(c.file, png(c.m.modules)); files.push(c); }
 const dec = spawnSync(BIN, files.map((c) => c.file), { encoding: 'utf8', timeout: 120000 });
-const rows = String(dec.stdout || '').trim().split('\n').filter(Boolean);
+const rows = String(dec.stdout || '').split('\n').filter((l) => l.startsWith('QR\t')).map((l) => l.slice(3));
 if (dec.status !== 0 || rows.length !== files.length) envBad('Vision 解码器没给全结果（退出码 ' + dec.status + '，' + rows.length + ' / ' + files.length + ' 行）' + String(dec.stderr || '').slice(0, 200));
 for (const r of rows) {
   const [i, count, ver, ecl, mask, b64] = r.split('\t');
+  if (!/^\d+$/.test(i) || !files[Number(i)]) envBad('Vision 解码器多打了一行认不出的：' + JSON.stringify(r.slice(0, 300)));
   if (count === 'err') envBad('Vision 读图报错：第 ' + i + ' 张');
   Object.assign(files[Number(i)], { found: Number(count), ver: Number(ver), ecl, mask: Number(mask), got: b64 === '-' ? null : Buffer.from(b64, 'base64').toString('utf8') });
 }

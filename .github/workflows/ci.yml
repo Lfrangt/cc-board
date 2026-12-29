@@ -19,16 +19,23 @@ jobs:
       - run: node test/projects.test.mjs
       - run: node test/suggest.test.mjs
       - run: node test/limits.test.mjs
+      - run: node test/gemini-balance.test.mjs   # 本地账本夹具，不访问 Gemini API
       - run: node test/route.test.mjs
       - run: node test/accounts.test.mjs
       - run: node test/update.test.mjs
       - run: node test/transcribe.test.mjs   # 假 vidscribe；不带 --real（真引擎要 2 GB 内存和本机的模型）
       - run: node test/agy.test.mjs   # 纯函数 + 假记录，不找真 agy、不读 ~/.gemini
+      - run: node test/gemini.test.mjs   # 假 claude 和 claude-gemini，不调真模型
       - run: node test/autopilot.test.mjs
+      - run: node test/keepwarm.test.mjs
       - run: node test/judge.test.mjs
       - run: node test/org.test.mjs
+      - run: node test/preview.test.mjs
+      - run: node test/remote.test.mjs
       - run: node test/app-shell.test.mjs
+      - run: node test/tabclose.test.mjs   # 私有 tmux 和假终端，不碰 Ghostty
       - run: node test/state.test.mjs
+      - run: node test/qr.test.mjs   # 用 macOS Vision 解码临时生成的二维码
 
   ui:
     runs-on: macos-latest
