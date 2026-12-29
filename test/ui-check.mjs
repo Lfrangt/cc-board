@@ -5,6 +5,7 @@
  *        diffSeg() 验逐笔补丁、文件入口、画布与加删行主题颜色、来源底栏、转义、错误和应答先后；DF_HTML 换页。
  *        undoSeg() 验 ⌘Z 单次 / 时限 / 输入焦点 / 提示覆盖、真实推迟清除、ccb_last 的成功发送 / 按卡取回 / 过期；UN_HTML 换完整页面做改坏对照。
  *        topbarLimitsSeg() 保留原有额度和顶栏尺寸断言，UI_ONLY=limits 可定点复核，LP_HTML 可回放旧顶栏。
+ *        eightUpHeaders() 验英文 8 格一屏 4 × 2、额度用完 / 安全拦截 / 待审阅的卡头按钮不出卡；UI_ONLY=eight-up 可单跑。
  *        geminiChipSeg() 验顶栏最后一格 Gemini 余额估算（11/23）：≈ 金额、花掉的比例、琥珀线、锚点 7 天以上变灰、提示的中英文、窄屏、没有 / null 不画、轮询换上新数；截图放 <OUT>/gemini-balance/；UI_ONLY=gbal 单跑，GB_HTML 换整页做红阶段与改坏对照。
  *        etaSeg() 验卡片牌子上的「预计 HH:MM 交 / 比预计晚 N 分钟」、跨到明天、悬停、不显示的三种、英文、窄条；UI_ONLY=eta / ET_HTML 支持红阶段与改坏对照。
  *        remotePreviewCheck() 验远程预览（C1 / C1.1）：远程模式点卡片上的路径带 sid 问 /api/remote/preview（浏览器里按服务的应答形状回、/rp/ 从预览端口取真文件并加 CSP 沙盒头），
@@ -3087,7 +3088,53 @@ async function glassSeg() {
     await ctx.close();
   }
 }
+async function eightUpHeaders() {
+  const ctx = await browser.newContext({ viewport: { width: 1520, height: 900 }, reducedMotion: 'reduce' });
+  try {
+    const page = await ctx.newPage();
+    const { limit, flag, done } = FX.sids;
+    const ids = new Set([limit, flag, done, FX.sids.auth, FX.sids.err, FX.sids.unfin, FX.sids.intr, FX.sids.recover]);
+    await page.addInitScript(() => localStorage.setItem('ccb_mode', '"wall"'));
+    // 固定成一个项目的八张卡，不让分组列或排位把要量的三张卡挤出第一屏。
+    await page.route('**/api/state*', async (route) => {
+      const res = await route.fetch({ url: new URL('/api/state?peek=1', FX.url).href });
+      const state = await res.json();
+      const sessions = state.sessions.filter((s) => ids.has(s.sid)).map((s) => ({ ...s, project: null }));
+      await route.fulfill({ response: res, json: { ...state, sessions, lost: [], pending: [] } });
+    });
+    await page.goto(FX.url + '&lang=en');
+    const density = page.locator('#rows [data-rows="2"]');
+    await density.click();
+    await page.waitForSelector('#stage .card');
+    const { grid, headers } = await page.evaluate((cases) => {
+      const cards = [...document.querySelectorAll('#stage > .card:not([hidden])')];
+      const boxes = cards.map((card) => card.getBoundingClientRect());
+      const inside = (r, b) => r.width > 0 && r.height > 0 && r.left >= b.left - 0.5 && r.top >= b.top - 0.5 && r.right <= b.right + 0.5 && r.bottom <= b.bottom + 0.5;
+      const viewport = { left: 0, top: document.querySelector('.bar').getBoundingClientRect().bottom, right: innerWidth, bottom: innerHeight };
+      const grid = { visible: boxes.filter((r) => inside(r, viewport)).length, columns: new Set(boxes.map((r) => r.left)).size, rows: new Set(boxes.map((r) => r.top)).size };
+      const headers = Object.fromEntries(Object.entries(cases).map(([name, sid]) => {
+        const card = cards.find((c) => c.dataset.sid === sid), head = card?.querySelector('.chead'), box = card?.getBoundingClientRect();
+        const actions = name === 'done' ? ['done', 'focus', 'archive', 'detail'] : ['focus', 'archive', 'detail'];
+        const clipped = actions.flatMap((act) => {
+          const button = head?.querySelector(`button[data-act="${act}"]`), r = button?.getBoundingClientRect();
+          if (r && inside(r, box) && inside(r, head.getBoundingClientRect()) && getComputedStyle(button).visibility === 'visible') return [];
+          return [{ act, rightInset: r ? Math.round(box.right - r.right) : null }];
+        });
+        return [name, { status: head?.querySelector('.meta')?.textContent, clipped }];
+      }));
+      return { grid, headers };
+    }, { limit, flag, done });
+    ok(await density.getAttribute('aria-pressed') === 'true' && grid.visible === 8 && grid.columns === 4 && grid.rows === 2,
+      'en 8 up: eight complete cards in a 4 × 2 grid', JSON.stringify(grid));
+    for (const [name, status] of Object.entries({ limit: /^Stopped · out of quota$/, flag: /^Stopped · safety block$/, done: /^To review · / })) {
+      const header = headers[name];
+      ok(status.test(header.status) && header.clipped.length === 0, `en 8 up: all header actions fit on ${name}`, JSON.stringify(header));
+    }
+  } finally { await ctx.close(); }
+}
 try {
+  if (!process.env.UI_ONLY || process.env.UI_ONLY === 'eight-up') await eightUpHeaders();
+  if (process.env.UI_ONLY === 'eight-up') { console.log('\n（UI_ONLY=eight-up：只跑了英文 8 格卡头，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'glass') { await glassSeg(); console.log('\n（UI_ONLY=glass：只跑了「玻璃 · 歌词式进展」这一段，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'diff') { await diffSeg(); console.log('\n（UI_ONLY=diff：只跑逐笔改动，不是整套）'); throw ONLY_DONE; }
   if (process.env.UI_ONLY === 'eta') { await etaSeg(); console.log('\n（UI_ONLY=eta：只跑了「预计交付」这一段，不是整套）'); throw ONLY_DONE; }
