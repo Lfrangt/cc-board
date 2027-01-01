@@ -1,0 +1,125 @@
+{
+ "note": "已有的、截图前没调 clipHas 的带 clip 截图，冻住不再增加。改了其中一行就在前面补 clipHas（见 test/shot-clip.mjs），从这里删掉；不要往这里加新行，除非合入的人审过。生成：node test/lint-shot-clip.test.mjs --update-baseline",
+ "hits": [
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "2f19b40b096f",
+   "head": "if (hb) { const x = Math.max(0, Math.min(hb.l - 140, vp.width - 640)), y = Math.max(0, Math.min(hb.t - 90, vp.height - 300)); await page.scr"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "2537b7f38ae5",
+   "head": "if (lang === 'zh' && w === 1520) await page.screenshot({ path: path.join(OUT, 'topbar-limits.png'), clip: { x: 0, y: 0, width: 1520, height:"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "554a2aca1912",
+   "head": "if (lang === 'zh') { await page.evaluate(() => paintLimits(window.__staleSt)); await page.screenshot({ path: path.join(OUT, 'topbar-limits-s"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "4f4cfd185195",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '01-中文-平常.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "95f6a2c18c40",
+   "head": "else await page.screenshot({ path: path.join(shots, '05-英文-平常.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "ec53c21fb84a",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '02-中文-快用完-琥珀.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "76482f6898f5",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '03-中文-锚点9天前-变灰.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "2dbdc52970d7",
+   "head": "await page.screenshot({ path: path.join(shots, '04-中文-1100宽-窄屏.png'), clip: { x: 0, y: 0, width: 1100, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "7eb11e2372f0",
+   "head": "await page.screenshot({ path: path.join(shots, (en ? '05-英文' : '01-中文') + '-都读到了.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "e6b08e83d360",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '02-中文-窗口关了-问坏了.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "048d59c5f1c8",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '03-中文-还没读到.png'), clip: { x: 0, y: 0, width: 1520, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "8477de427108",
+   "head": "await page.screenshot({ path: path.join(shots, '00-中文-1920宽-他的窗口.png'), clip: { x: 960, y: 0, width: 960, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "fb4242e167be",
+   "head": "await page.screenshot({ path: path.join(shots, '04-中文-1100宽.png'), clip: { x: 0, y: 0, width: 1100, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "ca93173f7ad8",
+   "head": "if (!en) await page.screenshot({ path: path.join(shots, '01-中文-收起.png'), clip: { x: 760, y: 0, width: 760, height: 60 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "a173c8678188",
+   "head": "await page.screenshot({ path: path.join(shots, (en ? '04-英文' : '02-中文') + '-点开.png'), clip: { x: 860, y: 0, width: 660, height: 900 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "8a20808b2362",
+   "head": "await page.screenshot({ path: path.join(shots, '03-中文-浅色-点开.png'), clip: { x: 860, y: 0, width: 660, height: 900 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "39efa46f357e",
+   "head": "await page.screenshot({ path: path.join(shots, '05-中文-1100宽-点开.png'), clip: { x: 440, y: 0, width: 660, height: 900 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "9fb4a00b24d3",
+   "head": "if (lang === 'zh') await page.screenshot({ path: path.join(OUT, 'col-new.png'), clip: { x: 0, y: 40, width: 1520, height: 120 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "8d70567c1551",
+   "head": "if (!en) await page.screenshot({ path: path.join(OUT, 'crash-01-new-zh.png'), clip: { x: 0, y: 0, width: 1520, height: 320 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "50f81a1f39af",
+   "head": "if (!en) await page.screenshot({ path: path.join(OUT, 'crash-02-running-zh.png'), clip: { x: 0, y: 0, width: 1520, height: 320 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "37f27cb7c366",
+   "head": "if (!en) await page.screenshot({ path: path.join(OUT, 'crash-03-stopped-zh.png'), clip: { x: 0, y: 0, width: 1520, height: 320 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "b488b5b1ddae",
+   "head": "if (en) { await setCR(page, C({ state: 'new' })); await page.screenshot({ path: path.join(OUT, 'crash-04-new-en.png'), clip: { x: 0, y: 0, w"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "54fe1b174b5d",
+   "head": "await page.screenshot({ path: path.join(OUT, 'crash-05-phone-zh.png'), clip: { x: 0, y: 0, width: 420, height: 360 } });"
+  },
+  {
+   "file": "test/ui-check.mjs",
+   "hash": "9c52d61d9223",
+   "head": "await page.screenshot({ path: path.join(OUT, 'crash-06-light-flow-zh.png'), clip: { x: 0, y: 0, width: 1520, height: 420 } });"
+  }
+ ]
+}

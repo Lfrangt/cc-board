@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 /**
+ * [INPUT]: 启动时从交互登录 zsh 补 PATH。重开时按 ./binpath.mjs 的 refindPath 重新查找 claude，查完再换缓存。./reboot.mjs 按开机编号和时间判重启补记、旧登记和接回结果。
+ * [INPUT]: ./route.mjs 的 shouldPokeAfterPost 让不改看板的只读 POST（预览查文件状态、手机要钥匙网址、存粘贴的文件、录音转文字）跳过长轮询强制刷新。
+ * [OUTPUT]: /api/state 的 rebootBars 按批列出静默、转发和一天内的过期数。/api/crash 的 dismissExpired 只允许看板确认过期。只放出转发时不要求归档可写。
  * [INPUT]: 依赖 ~/.claude/sessions 的会话登记（进程号、状态）、~/.claude/projects、~/.codex/sessions 和 ~/.factory/sessions（config 的 droid 打开才读）的对话记录（jsonl，只读）；
  *          依赖 tmux（每个窗口一台：-S ~/.cc-board/tmux/<会话名>.sock，11/16 之前开的在 -S ~/.cc-board/tmux.sock；每台由一个 /bin/sh 看护起在前台，退出状态写 <数据目录>/tmux-exit.log）和 Ghostty 的 AppleScript 接口往会话里送字；依赖 osascript 发系统通知；依赖 ./projects.mjs 认会话属于哪个项目；依赖 ./suggest.mjs 读输入框上的预判；依赖 ./limits.mjs 汇总各订阅的周额度；依赖 ./route.mjs 把 /api/new 里声明的档位 tier 翻成模型和强度；依赖 /usr/bin/open 打开正文里的路径（/api/open）；依赖 ./preview.mjs 起内置预览的只读端口；
  *          依赖 ./org.mjs 定「哪个窗口归哪个窗口管」；依赖 /usr/sbin/lsof 和 /bin/ps 认出是哪个会话在调 /api/new（测试用 CCBOARD_LSOF / CCBOARD_PS 换掉）；config.json 的 org.chief 指向的 JSON 文件（只读，点名总管）。
@@ -7,7 +10,7 @@
  * [OUTPUT]: APNs 设备登记与通知合批推送；前台空闲两分钟时额外放行手机推送，Mac 横幅门不变；密钥只在首次发送时异步读，试验场只连显式假地址。
  *           【待审阅】推送（11/25 手表）：只发给登记时带 kinds: ["review"] 的设备，按 config.json 的 reviewBatchSec（默认 30 秒）单独合批，只含 review 的不带 sound；Mac 横幅和 alert / notify 日志不含它，另记 review 行。
  *           对外提供 127.0.0.1:4747 上的页面 /、/health 和 /api/*（state（带 peek=1 只看不取提示；org = 架构视图的上下级）、turns、diff（只读这一轮逐笔补丁）、send、new、archive、unarchive、delete、ack、answer、open、preview…）；
- *           另起 preview.mjs 的只读预览端口（默认 4747 + 1000），/api/preview 给正文里的路径发预览网址和类型（网页、PDF、图、音视频、文本；多半是图 / 视频的文件夹、或 body.paths 里的一批图回 gallery；第一层有 2 个以上网页的文件夹、或 body.paths + canvas: true 的一批网页回 canvas）
+ *           另起 preview.mjs 的只读预览端口（默认 4747 + 1000），/api/preview 给正文里的路径发预览网址和类型（网页、PDF、图、音视频、文本；多半是图 / 视频的文件夹、或 body.paths 里的一批图回 gallery；第一层有 2 个以上网页的文件夹、或 body.paths + canvas: true 的一批网页回 canvas）；/api/preview/stat（12/1 自动刷新）收 {urls} 回每个文件的 {m, s}、null（不在了）或 false（编号不认得，不当成删了），不记日志
  * [POS]: 总控台唯一的服务进程，由 app/main.swift 启动和重启，ui.html 只通过 /api 和它说话。
  *        它把每个会话压成四样：你问了什么 / 它在干嘛 / 它交付了什么 / 它为什么停了（alertOf 是「要不要你跟进」的唯一判断处）。
  *        读记录时把每次工具调用交给 noteTool 记证据，每轮用 classify 给会话、启动中、进程退出的卡片都标上 project。
@@ -15,20 +18,27 @@
  *        digest() 从每次交付里取一句结论和要你做的事；中英文状态标记（如【待跟进】或 [Needs you]）优先于正文判断。
  *        换了端口、数据目录或主目录就自认是试验场：不碰 Ghostty（「去终端」只记一行 focus … dry）、不发系统通知。
  *        watchGone 判「一起退出」（10 秒内 ≥ 3 个窗口的进程没了、不是总控台自己停的）：连闲着的一起记成 lost（同一个 crash 编号），当场写 <数据目录>/crash/<时间>/ 快照；
+ *        记成 lost 那一刻进程确实没了（ESRCH）、登记里有 startedAt，就在归档条目里记 deadPid / deadStart（号和登记的 startedAt）：scanNow 遇到同号、同起始时间的旧登记不算活着（号被别的进程占了也不复活）；拿不准（进程还活着 / EPERM / 没 startedAt）不记，照旧。
  *        归档保存原账号；接回先核账号可用，再包启动命令，Code Mode 位于账号层内。
+ *        首次监听后先补记重启批，再刷 live.json。重启批默认静默。放出后等收件人上墙再投。
  *        /api/crash 的 restore 让 restoreLoop 一个一个接回（看负载、每个隔一阵、总管 / 负责人先），/api/state 的 crash 给界面画横幅。
  *        归档的会话由 purgeSessionTmp 清它在 /tmp/claude-<uid> 下的临时目录：删掉的当场清，留着的归档满 3 天清。
+ *        config 的 archiveKeepDays 打开时（12/12）：归档列表只显示这几天内的；purgeDeleted 每 12 小时交给 archive-expire.mjs 一轮：满 8 天的条目删掉，Claude 记录挪到 archiveColdDir（冷盘挂着才挪，不删），其余 provider 只删条目。
  *        suggestLoop 每 2.5 秒读一遍空闲 tmux 会话的屏幕（capture-pane -e，只读），交给 suggest.mjs 取灰字建议和「下一步 1/2/3」，挂在 /api/state 的 suggest 字段上；它们不进对话记录。
  *        limitsLoop 每 30 秒让 limits.mjs 汇总一遍各订阅的周额度（Codex 读它的记录，只在 codex 打开时；Claude 读状态栏取数脚本存在 <数据目录>/limits 的文件），挂在 /api/state 的 limits 字段上，顶栏右上角显示；Claude 条目带上 config.json accounts 里登记的名字（name），和新任务的账号下拉同名。
  *        limits 里还有 gemini：Gemini API 预付余额的估算（<数据目录>/limits/gemini-balance.json 人读的锚点 − config.json geminiLedgers 账本里锚点之后的花费），没有锚点就是 null。
+ *        11/28 又加三格：agy（Antigravity 订阅的 5 小时 / 周额度，读 <数据目录>/agy/*.tap.json，config 的 antigravity 打开才读）、anthropic（Claude Console 预付余额的估算，锚点 anthropic-balance.json − anthropicLedgers，可带赠金和过期时间）、
+ *        droid（Factory 每月的券用掉的 credits，锚点 droid-credits.json + ~/.factory/sessions 的 tokenUsage.factoryCredits，config 的 droid 打开才读）；没有数据都是 null。
  *        /api/new 先过 route.mjs：开窗口的一方（比如总指挥窗口）声明档位 heavy / standard / light，服务翻成 --model / --effort 再交给 newSession，写错的档位拦下、不开窗口；不声明档位就沿用 settings.json 的默认（界面「新任务 → 默认」走这条）。声明了档位的，应答带 route，日志记一行 route。
  *        /api/new 带了 brief（七栏派活单）的再过 route.mjs 的 briefNew：缺栏、空白、只写「无」、派给和 tier / model 对不上都拒开（日志 brief … reject），齐了按固定版式拼在 prompt 前面（应答带 brief: true，日志 brief … ok）；没带 brief 的一字不差照旧。
+ *        Auto 选档第一步（12/9，只记录）：config 的 autoTier 打开时，他本人（带 Origin 或走手机远程端口）开的 Claude 窗口、任务不空、没写 tier / brief 的，开窗成功后不 await 地问一次 claude -p（haiku，route.mjs 的 tierArgs）该是哪一档，
+ *        答案只写 <数据目录>/auto-tier.jsonl（任务文字只落 sha256 前 12 位，另记开窗钟点和登记名当找回原话的指针）和日志 autotier 一行，开法一点不变。15 秒到点 SIGTERM、再 0.5 秒 SIGKILL；失败冷却 30 秒；同一段文字 10 分钟复用；同时最多问两个。见 askTier / shadowTier。
  *        FIX-1（11/24 返修）起，请求另带的 prompt 里又写了一张派活单、派活单加 prompt 超过 14000 字节（BRIEF_MAX），也拒；判断都在 briefNew 里，这里只把 prompt 递过去。
  *        每个 Claude 会话记着它最近一条真回复的 model 和 effort（对话记录里每条 assistant 消息自带，跟着 /model、/effort 走），卡片右上角的模型胶囊显示它；Codex 会话用开窗口时给的值。
- *        启动时读一次数据目录里的 config.json（CONFIG）：项目表交给 useRules；autoTrust、codex、droid、autoTidy、tidyJudge 五个开关默认关。
+ *        启动时读一次数据目录里的 config.json（CONFIG）：项目表交给 useRules；autoTrust、codex、droid、autoTidy、tidyJudge、autoTier 六个开关默认关。
  *        autoTidy 打开时，watchTidy() 把「已经交付、歇着、没人在等、没人再理」的会话交给 archiveSession 自动收工（tidyDue 定哪些，tidyVerdict 定删还是留）；
  *        tidyJudge 也打开时，无需处理的交付安静 4 小时，askJudge 用 ./judge.mjs 的参数跑一次 claude -p（haiku）读它最后那段交付：做完了就收，还有要你定的事就不收、卡片改成待跟进（applyJudged）；11/17 car5 起四条线到点都先问、只有 done 才收（它自己还有后续、要你定、判不出来都不收），答案落盘 judged.json；
- *        「你点过审完了」由界面经 /api/processed 告诉它（map 新增 / clear 撤销），落盘 processed.json（重启读回），界面每次载入、服务换了一台（重启）时也重发一遍；
+ *        「你点过审完了」由界面经 /api/processed 告诉它（map 新增 / clear 撤销），落盘 processed.json（重启读回；会话离墙后留 7 天，窗口关掉重开还在），界面每次载入、服务换了一台（重启）时也重发一遍；
  *        /api/state 的 processed 再发回给每个页面（只给墙上的、和现在这一次交付对得上的），所以在一台上点了「审完了」，另一台下一拍也算处理过。
  *        架构视图（谁归谁管）：apply() 从主线记录里记下别的窗口发来的每条消息（按发信人累计）、他本人开了几轮、这一轮是谁开的、上下文多大；
  *        Track.tick 给在跑的会话数正在跑的子 agent；/api/new 当场记下是哪个会话开的窗口（spawn.json：带 Origin 的是他本人，不记；body.from；否则按端口用 lsof 认）；
@@ -40,6 +50,10 @@
  *        手机远程的预览（/api/remote/preview、/rp/<钥匙>/）：只给这个会话交付里写到的文件；一个路径只解析一次（rpResolve：先按字面规整、再取真身，大小写和 firmlink 别名收成一种写法），
  *        主目录和它的上层按 dev+ino 认；钥匙绑真身和 dev+ino，GET 时按 O_NOFOLLOW 打开、核同一个文件再从这个 fd 发；PDF 按附件发；拒绝日志里的钥匙换成 <key>。
  *        图集列完以后 rpBind() 把工作目录钉在核过的文件夹上（chdir + 核「.」的 dev+ino），按文件名逐张打开、钥匙绑打开出来的 dev+ino，再换回原来的目录（11/24 ng 车）。
+ *        手机「作品」（12/16）：远程的 /api/works 不带本机路径（worksRemote，带 s=<scannedAt> 没换过只回状态；是不是同一个文件看编号 f，12/28）；/wk/<id>.jpg 远程认设备凭证、只发作品索引里的；
+ *        POST /api/remote/work 按作品 id 发原件的钥匙网址（workFile：规矩同 rpFile，留的副本只认 works/keep 下的），钥匙和远程预览同一套（rpKey / rpServe）。
+ *        GET /rp/…?w=480 给一张最长边 480 的 JPEG（12/22，./smallpic.mjs）：钥匙到 rpOpen 的每一道都过了才做，从核过的 fd 做，等完再核一次钥匙；做不了的回原图，有没有 x-rp-small 头分得出来。
+ *        GET /api/usage 共用一份扫描缓存。usageRemote 隔离扫描报错和标签中的路径。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 // 只读 ~/.claude/sessions（会话登记）和 ~/.claude/projects（对话记录），不读终端画面（弹着选择框的会话除外）。
@@ -50,22 +64,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { parseSuggest, promptEmpty } from './suggest.mjs';                                   // 输入框上的灰字建议和「下一步 1/2/3」（只从屏幕读）
-import { codexLimits, claudeLimits, geminiLimits, purgeTaps, limitPins, parseLimitsPin, TAP_PREFIX } from './limits.mjs';            // 顶栏右上角的各订阅周额度（Codex 读它自己的记录，Claude 读状态栏取数脚本存的文件），和 Gemini API 余额的估算
+import { parseShellPath, parseMarkedPath, PATH_MARK, mergePath, refindPath, fallbacks, pickBin } from './binpath.mjs';
+import { parseBootId, parseBootAt, oldRegistration, classifyArchive, parseLive, snapshotItems, endedNames, rebootPlan, rebootBars, resumeRank, pressureGate, resumeOutcome, breakerStep, autoNext, resumeOn } from './reboot.mjs';
+import { parseSuggest, promptEmpty, parseAskScreen, askPick, askOnScreen, askSame, askBoxKey, askBoxSame } from './suggest.mjs';                                   // 输入框上的灰字建议和「下一步 1/2/3」（只从屏幕读）
+import { codexLimits, claudeLimits, geminiLimits, agyLimits, agyKeepFile, anthropicLimits, aigwLimits, droidLimits, slimDroidApi, droidApiLimits, shapeKeys, purgeTaps, limitPins, parseLimitsPin, TAP_PREFIX } from './limits.mjs';            // 顶栏右上角的各订阅周额度（Codex 读它自己的记录，Claude 读状态栏取数脚本存的文件），和 Gemini API 余额的估算
 import { noteTool, classify, pinnable, useRules } from './projects.mjs';
-import { agyStatus, agyReject, agyArgs, agySettings, parseAgyModels, agyUserText, agyText, agyTs, transcriptCandidates, agyStepLine, agyEdit, AGY_BUSY } from './agy.mjs';
-import { judgeArgs, judgeInput, parseJudge, failReason, VERDICTS } from './judge.mjs';             // 自动收工收之前看一眼：问小模型什么、答案怎么认
-import { routeNew, briefNew, parseDroidModels, droidPick } from './route.mjs';                               // 新窗口用哪个模型、多大强度：调用方声明档位，这里翻成参数；带了派活单（brief）的，七栏核过再拼进 prompt
-import { parseAccounts, parseFallback, pickDefault, accountState, wrapLaunch, wrapBackground, loginLabel } from './accounts.mjs';   // 新任务选账号：token 在钥匙串里，开会话时由一层 zsh 读出来     // 认会话属于哪个项目（按它动过的文件夹 + 标题 + 在哪一列开的）
+import { agyStatus, agyReject, paneBeat, fixRegAt, pidGone, runBounded, LIST_DEADLINE_MS, LIST_KILL_MS, agyArgs, agySettings, agyTrustScreen, parseAgyModels, groupAgyModels, agyUserText, agyText, agyTs, transcriptCandidates, agyStepLine, agyEdit, AGY_BUSY } from './agy.mjs';
+import { judgeArgs, judgeModelOf, judgeInput, parseJudge, failReason, VERDICTS, WAIT_ONS, waitOnArgs, parseWaitOn } from './judge.mjs';             // 自动收工收之前看一眼：问小模型什么、答案怎么认
+import { FirstBook, plainTitle } from './firstprompt.mjs';                                                     // 开窗口时的第一句话（手机墙标题兜底，12/4）
+import { routeNew, briefNew, parseDroidModels, droidPick, tierArgs, tierInput, parseTier, autoEligible, autoWatch, AUTO_WATCH_PICKED, autoTierOn, autoOpen, tierMemo, compactAt, shouldPokeAfterPost } from './route.mjs';                               // 新窗口用哪个模型、多大强度：调用方声明档位，这里翻成参数；带了派活单（brief）的，七栏核过再拼进 prompt
+import { parseAccounts, parseFallback, pickDefault, parseAcctAuto, pickAcctAuto, autoTrack, accountState, wrapLaunch, wrapBackground, loginLabel } from './accounts.mjs';   // 新任务选账号：token 在钥匙串里，开会话时由一层 zsh 读出来     // 认会话属于哪个项目（按它动过的文件夹 + 标题 + 在哪一列开的）
+import { smallPics, wantSmall, SMALL_PX } from './smallpic.mjs';                                                  // 手机看图时的小图（/rp/…?w=480，12/22）
 import { startPreview, kindOf, mimeOf, readText, serveFile, listGallery, canon, isTop, homeIds, idOf } from './preview.mjs';                                // 正文里的 HTML 点开在总控台里看（另一个端口，只读）
 import { buildOrg } from './org.mjs';
+import { parseStanding, readStanding, standingRole, missingLines, presentIds } from './standing.mjs';
+import { parkMode, parkRound, scanTimers, waitOnRecord, PARK_ROUND_MS } from './park.mjs';   // 闲窗口停放的影子阶段（12/13）：只判会停谁、只写日志
+import { parseArchiveConf, archiveShown, runExpire, expireLine, budgetLine, shouldRetry, coldLine, coldTestPath } from './archive-expire.mjs';   // 归档只留 archiveKeepDays 天；满 8 天的 Claude 记录挪到冷盘（12/12）
 import { pathsIn, RP_TTL, RP_KEEP, rpKeyOk, hiddenPath, parseHidIdle, pushWould, parseApns, pushToken, pushEnv, pushKinds, pushItems, pushPayload, apnsJwt, apnsVerdict, parseRemote, gate, allowed, checkDevice, newCode, useCode, newDevice, loadDevices, PAIR_HTML, PAIR_MS } from './remote.mjs';   // 远程准入、配对和推送纯规则
 import { parseUpdateConf, createUpdater } from './update.mjs';               // 公开安装包检查新版本、自动下载（只连 github.com，config 的 updateCheck / autoUpdate）
 import { parseAudio, createTranscriber, runGroup, voiceEnv, voiceSetup, parseVoiceHotwords, hotwordArg, sweepVoice, MAX_BODY, TOO_LONG, BUSY } from './transcribe.mjs';           // 手机录音转文字：手机只录、传上来，转写在这台 Mac 上本地做（vidscribe，不联网不花钱）
 import { qrSvg } from './qr.mjs';                                               // 配对链接画成二维码（零依赖）
+import { buildReport, buildRemain, readTapFiles, loadCache } from './usage.mjs';                        // 顶栏「用量」：每天用了多少 token、按官方 API 价折合多少美元（读记录的活在子进程里做）
+import { loadWorks, worksView, parseWorksConf, THUMB_RE } from './works.mjs';                            // 顶栏「作品」：各窗口交付过的图 / 视频 / 网页（扫记录、做缩略图的活在子进程里做）
 import { parseAutoConfig, autoArgs, autoInput, parseAuto, hardStop, autoMessage, isAutoPrompt, autoBlock, quotaHold, KW_TEXT, isKeepWarm, parseKeepWarm, keepWarmDue, kwPaneGate } from './autopilot.mjs';   // 自动续跑：哪些窗口能替他把灰字建议发出去、先问小模型                                         // 架构视图：哪个窗口归哪个窗口管（规则全在那里，这里只备料）
+import { frame, neutralize, isFyi, boxEmpty, gateReason, resolveTarget, senderCheck, findSender, keyedLock, takeHeld, RateBook, RelayGate, RelayQueue, RELAY_PENDING_MAX, relayLine, appendLog, parseRelayConf, isRelayText, turnKind } from './relay.mjs';   // 窗口之间转发：认发件人、清理正文、什么时候能打字
 
 const HOME = os.homedir();
 const DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -92,6 +116,17 @@ const STALL_MS = Number(process.env.CCBOARD_STALL_MS) || 20 * 60000;   // 显示
 const REAL_HOME = (() => { try { return os.userInfo().homedir; } catch { return HOME; } })();
 const SANDBOX = HOME !== REAL_HOME || PORT !== 4747 || path.resolve(DATA) !== path.join(REAL_HOME, 'Library/Application Support/cc-board');
 const READONLY = process.env.CCBOARD_READONLY === '1';                 // 只读：所有会改东西的接口一律拒绝，也不往数据目录写（拿真实会话预览时用）
+const USAGE_FILE = path.join(READONLY ? os.tmpdir() : DATA, READONLY ? `ccboard-usage-cache-${crypto.createHash('sha1').update(path.resolve(DATA)).digest('hex').slice(0, 10)}.json` : 'usage-cache.json');   // 每天用量的小计缓存；只读服务不写数据目录，放临时目录，文件名按数据目录定（同一份数据的只读实例共用一份，不按进程号越积越多）
+const USAGE_MIN_MS = Number(process.env.CCBOARD_USAGE_MS) || 60000;  // 两次扫描至少隔这么久（扫的是增量，通常几秒；第一次全量约 30 秒–几分钟）
+const USAGE_KILL_MS = 15 * 60000;                                    // 子进程跑超过这么久就停掉（只停自己起的这一个）
+const WORKS_LIVE = path.join(DATA, 'works');
+// 作品索引、缩略图、留的那份。只读服务不写数据目录：线上那份索引在就直接读它、自己不扫（12/14 审查：不然它会把真记录再扫一遍、往系统临时目录拷东西）；
+// 没有线上那份（上线前拿真记录预览）才扫到系统临时目录，而且不留副本（--keep-mb 0）
+const WORKS_DIR = !READONLY || fs.existsSync(path.join(WORKS_LIVE, 'index.json')) ? WORKS_LIVE : path.join(os.tmpdir(), `ccboard-works-${crypto.createHash('sha1').update(path.resolve(DATA)).digest('hex').slice(0, 10)}`);
+const WORKS_SCAN = !READONLY || WORKS_DIR !== WORKS_LIVE;
+const WORKS_MIN_MS = Number(process.env.CCBOARD_WORKS_MS) || 60000;  // 两次扫描至少隔这么久（增量，通常一两秒；第一次全量约 30 秒，缩略图分几趟做完）
+const WORKS_EVERY_MS = 20 * 60000;                                   // 没人打开也每 20 分钟扫一次：scratchpad 里的图窗口一收就没了，要趁它还在留一份
+const WORKS_KILL_MS = 10 * 60000;
 // 一个数据目录只许一份能写的服务（11/16 14:23 事故）：窗口环境里继承了线上服务的 CCBOARD_DATA，一份沙盒服务（假主目录、别的端口）照着它起来，
 // 它的 tmux 里没有那些窗格，prunePins / pruneSpawns 就把真实的 pins.json、spawn.json 写成了 {}（线上服务 94 秒后写回，没丢东西）。
 // 现在：起来前读 <数据目录>/server.json（上一份能写的服务记的端口和进程号）；那个端口不是自己的，它的 /health 又答话、进程号和数据目录都对得上
@@ -122,6 +157,23 @@ const TMUX_DIR = path.join(path.dirname(TMUX_SOCKET), 'tmux');
 if (!READONLY) try { fs.mkdirSync(TMUX_DIR, { recursive: true, mode: 0o700 }); } catch (e) { console.log(`tmux ${new Date().toISOString()} 建不了每个窗口的套接字目录 ${TMUX_DIR}：${e.message}`); }
 if (!SANDBOX && !READONLY) try { const rd = path.join(path.dirname(TMUX_SOCKET), 'README.txt'); fs.writeFileSync(rd, '这是总控台（cc-board）线上 tmux 的套接字目录。\n每个窗口一台 tmux：tmux/<会话名>.sock（11/16 起新开的）；tmux.sock 是之前开的窗口共用的那一台。不要删这个目录和里面的套接字：删了以后总控台连不上那些窗口。\n看一个窗口：tmux -S ~/.cc-board/tmux/<会话名>.sock ls；老窗口：tmux -S ~/.cc-board/tmux.sock ls（不要用 tmux -L ccboard，那是 11/16 之前的写法）。\ntmux-exit.log 在数据目录里：每台 tmux 是怎么退出的（exit 0 = 自己退的，signal 9 = 被硬杀）。\n'); } catch {}
 const sockPath = (name) => path.join(TMUX_DIR, name + '.sock');
+// 登录项拿到的 PATH 很短。复制会话环境前只读一次交互配置，保留服务原有的查找顺序。
+function loadLoginPath() {
+  if (SANDBOX && process.env.CCBOARD_LOGIN_PATH === '0') return '跳过（CCBOARD_LOGIN_PATH=0，只在试验场认），新增 0 个目录';
+  const r = spawnSync('/bin/zsh', ['-ilc', `print -r -- "${PATH_MARK}$PATH"`], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, killSignal: 'SIGKILL',
+  });
+  if (r.error) return r.error.code === 'ETIMEDOUT' ? '没问出 PATH（5 秒超时）' : `没问出 PATH（${r.error.code}）`;
+  if (r.status !== 0) return `没问出 PATH（zsh ${r.signal || '退出码 ' + r.status}）`;
+  const extra = parseMarkedPath(r.stdout);
+  if (!extra) return `没问出 PATH（输出里没有 ${PATH_MARK}）`;
+  const base = new Set((process.env.PATH || '').split(':').filter(Boolean));
+  // 线上：登录 shell 的顺序排前，窗口里用到的 python3、codex 和他终端里的同一份（审稿第 2 条）。
+  // 试验场：服务原来的 PATH 排前，测试放在最前面的假命令不被 path_helper 带进来的真命令盖掉。
+  process.env.PATH = SANDBOX ? mergePath(process.env.PATH, extra) : mergePath(extra, process.env.PATH);
+  return `新增 ${process.env.PATH.split(':').length - base.size} 个目录`;
+}
+console.log(`path ${new Date().toISOString()} ${loadLoginPath()}`);
 // 起 tmux 的环境：去掉 CLAUDE*（11/16 总控台 App 是从一个 Claude 会话里拉起来的，服务环境里一直带着那个早已不在的会话的变量；
 // tmux 服务器起来时把它们带进全局环境，新窗口继承 CLAUDE_CODE_CHILD_SESSION=1 就被当成子会话：不存对话记录、不登记，总控台看不到）。TMUX / TMUX_PANE 同理不往下传
 const TMUX_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE|CCBOARD_)/.test(k) && k !== 'TMUX' && k !== 'TMUX_PANE'));   // CCBOARD_* 同理（11/16 14:23 窗口里继承的 CCBOARD_DATA 让一份沙盒服务写坏了真实数据，cc-board-9e 的 datalock 同样剥）
@@ -141,7 +193,7 @@ const WATCH_SH = 'tm=$1; sock=$2; name=$3; log=$4\n' +
   'wait "$pid"; st=$?\n' +
   'if [ "$st" -gt 128 ]; then how="signal $((st-128)) $(kill -l $((st-128)) 2>/dev/null)"; else how="exit $st"; fi\n' +
   'echo "$(/bin/date +%Y-%m-%dT%H:%M:%S%z) end $name pid=$pid $how" >> "$log"\n' +
-  '"$tm" -S "$sock" list-sessions >/dev/null 2>&1 || /bin/rm -f "$sock"\n';   // 这个套接字上已经没有服务器在应答才收
+  '"$tm" -u -S "$sock" list-sessions >/dev/null 2>&1 || /bin/rm -f "$sock"\n';   // 这个套接字上已经没有服务器在应答才收
 const WATCH_SPAWN = '/bin/sh -c "$1" ccb-watch "$2" "$3" "$4" "$5" </dev/null >/dev/null 2>&1 &';   // 外面这层马上退出：看护被 1 号进程收养
 // 自动收工的四条线（autoTidy 打开时；smart 线还要 tidyJudge）。11/13 的需求：做完的窗口常常没人去关，要自动判断一个窗口是不是已经结束。
 const TIDY_FAST_MS = Number(process.env.CCBOARD_TIDY_FAST_MS) || 10 * 60000;          // 你点了「审完了」之后，它再安静这么久
@@ -152,6 +204,8 @@ const TIDY_SMART_MS = Number(process.env.CCBOARD_TIDY_SMART_MS) || 4 * 3600000; 
 // 归档后它没人管，一个会话能留几百 MB（11/15 已归档的 23 个共 2.5 GB）。删掉的会话当场清；留着的归档这么久以后清，期间接回来还能用。
 // 试验场默认指向假主目录里：测试忘了设也碰不到真的 /tmp。
 const CLAUDE_TMP = process.env.CCBOARD_CLAUDE_TMP || (SANDBOX ? path.join(HOME, '.claude-tmp') : '/tmp/claude-' + process.getuid());
+// 工作目录在某个会话的 scratchpad 里 = 别的窗口起的测试探针。<CLAUDE_TMP>/<工作目录编码>/<会话号>/scratchpad/…，/tmp 在 macOS 上登记成 /private/tmp
+const probeCwd = (cwd) => typeof cwd === 'string' && [CLAUDE_TMP, '/private' + CLAUDE_TMP].some((t) => cwd.startsWith(t + '/') && /^\/[^/]+\/[^/]+\/scratchpad(\/|$)/.test(cwd.slice(t.length)));
 const KEEP_TMP_MS = Number(process.env.CCBOARD_KEEP_TMP_MS) || 3 * 86400000;
 // 架构视图（谁归谁管）用的几个数
 const SIDE_MS = 5000;                     // 在跑的会话多久读一次 subagents 文件夹（数子 agent、看「卡住了」）
@@ -172,11 +226,11 @@ const CONFIG_FILE = path.join(DATA, 'config.json');
 //   起因：当晚总指挥开出去的几条分支，标题只写到「…分支」、没有「负责人」三个字，一条也没被认出来，有一条还被画到了它自己手下的窗口下面。
 // seats（11/17 khalil-49）：{ 项目 key: 文件路径 }，文件点名这个项目的现任负责人（见 seatsNow）。写错的那一条丢掉、记进 seatsBad，不让整份 config 不用：架构图出错不该连累开窗口。
 const BRANCH_TAIL = '(?<=[\\u4e00-\\u9fff]{2})(?<!合并|合进|合入|并入|清理|删除|删掉|切换|切到|新建|新开|拉取|拉出|推送|远程|本地|临时|功能|特性|发布|开发|修复|热修|上线|回滚|[主旧切删拉推建合])分支(?=\\s*(?:交接|接手|开工|接班)?\\s*$)';
-const ORG_DEF = { chief: '', seats: {}, seatsBad: 0, chiefWords: '总管|chief of staff', leadWords: '总指挥|负责人|(?:^|[^a-z])lead(?:$|[^a-z])', headWords: '(?<=[\\u4e00-\\u9fff])(?<!总)负责人|head of|' + BRANCH_TAIL };
+const ORG_DEF = { chief: '', seats: {}, seatsBad: 0, standing: {}, standingBad: 0, chiefWords: '总管|chief of staff', leadWords: '总指挥|负责人|(?:^|[^a-z])lead(?:$|[^a-z])', headWords: '(?<=[\\u4e00-\\u9fff])(?<!总)负责人|head of|' + BRANCH_TAIL };
 function parseOrg(o) {                   // 写错了就抛出去，和别的键一样：整份 config 不用，记一行日志
   if (o === undefined) return { ...ORG_DEF };
   if (!o || typeof o !== 'object' || Array.isArray(o)) throw new Error('org 要是一个对象');
-  const out = { ...ORG_DEF, seats: {}, seatsBad: 0 };
+  const out = { ...ORG_DEF, seats: {}, seatsBad: 0, standing: {}, standingBad: 0 };
   if ('seats' in o) {                    // 宽松：整段不是对象、某一条 key / 路径写错，都只丢掉那些，照旧按字样认负责人
     const v = o.seats;
     if (!v || typeof v !== 'object' || Array.isArray(v)) out.seatsBad = 1;
@@ -184,6 +238,8 @@ function parseOrg(o) {                   // 写错了就抛出去，和别的键
       if (/^[a-z][a-z0-9_.:-]{0,63}$/i.test(k) && typeof f === 'string' && /^(?:~\/|\/)./.test(f)) out.seats[k] = f; else out.seatsBad++;
     }
   }
+  // standing：{ 岗位名: 名单文件 }，名单里的会话不自动收工（见 standing.mjs）。宽松同 seats：写错的那条丢掉、记进 standingBad
+  if ('standing' in o) { const p = parseStanding(o.standing); out.standing = p.standing; out.standingBad = p.bad; }
   if ('chief' in o) {
     if (typeof o.chief !== 'string' || (o.chief && !/^(?:~\/|\/)./.test(o.chief))) throw new Error('org.chief 要是 ~/ 或 / 开头的文件路径');
     out.chief = o.chief;
@@ -214,16 +270,17 @@ function parseGemini(v) {
 }
 // geminiLedgers 键（11/23，Khalil：「把 Google 的 API 还剩多少钱也放进去」）：记 Gemini 花费的账本路径（.tsv / .jsonl，绝对路径或 ~/ 开头），
 // limits.mjs 拿锚点余额减掉它们记的钱。不是数组只关这一项、日志一行；数组里写错的那一条单独丢掉；不写 = 没有账本（有锚点也只显示锚点读数）
+// anthropicLedgers（11/28）：顶栏「Claude API」那格（Claude Console 预付余额）的账本，写法和 geminiLedgers 一模一样，同一个解析
 const GEMINI_LEDGERS_MAX = 8;
-function parseGeminiLedgers(v) {
+function parseGeminiLedgers(v, key = 'geminiLedgers') {
   if (v === undefined) return [];
-  if (!Array.isArray(v)) { console.log(`config ${CONFIG_FILE}：geminiLedgers 不用（要是路径数组），余额只减不到花费`); return []; }
+  if (!Array.isArray(v)) { console.log(`config ${CONFIG_FILE}：${key} 不用（要是路径数组），余额只减不到花费`); return []; }
   const list = []; let bad = 0;
   for (const x of v) {
     const p = typeof x === 'string' ? (x.startsWith('~/') ? path.join(HOME, x.slice(2)) : x) : '';
     if (list.length < GEMINI_LEDGERS_MAX && p && path.isAbsolute(p) && !/[\0\r\n]/.test(p) && /\.(tsv|jsonl)$/i.test(p)) list.push(path.normalize(p)); else bad++;
   }
-  if (bad) console.log(`config ${CONFIG_FILE}：geminiLedgers 丢掉 ${bad} 条（要 .tsv / .jsonl 的绝对路径或 ~/ 开头，最多 ${GEMINI_LEDGERS_MAX} 条）`);
+  if (bad) console.log(`config ${CONFIG_FILE}：${key} 丢掉 ${bad} 条（要 .tsv / .jsonl 的绝对路径或 ~/ 开头，最多 ${GEMINI_LEDGERS_MAX} 条）`);
   return list;
 }
 // reviewBatchSec 键（11/25 手表，总管 khalil-4c 定）：【待审阅】推送的合批窗口（秒）。第一件站稳以后等这么久，期间站稳的几件合成一条推送。
@@ -237,33 +294,42 @@ function parseReviewBatch(v) {
 }
 let CONFIG_OK = false;                  // 启动时 config.json 整份用上了没有。没用上（没有、坏了、某个键写错）就一直用默认值，自动续跑重读也不会把它打开（见 autoConf）
 const CONFIG = (() => {
-  const def = { autoTrust: false, codex: false, droid: false, antigravity: false, autoTidy: false, tidyJudge: false, accounts: [], defaultAccount: '', judgeAccount: '', gemini: '', geminiLedgers: [], limitsPin: null, accountFallback: null, voiceHotwords: [], org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf(), reviewBatchSec: REVIEW_BATCH_DEF };
+  const def = { autoTrust: false, codex: false, droid: false, antigravity: false, antigravityAuto: false, autoTidy: false, tidyJudge: false, autoTier: false, accounts: [], defaultAccount: '', judgeAccount: '', judgeModel: judgeModelOf(), gemini: '', geminiLedgers: [], anthropicLedgers: [], limitsPin: null, accountFallback: null, accountAuto: null, voiceHotwords: [], org: { ...ORG_DEF }, auto: parseAutoConfig(), remote: parseRemote(), apns: parseApns(), update: parseUpdateConf(), reviewBatchSec: REVIEW_BATCH_DEF, relay: parseRelayConf(), archive: parseArchiveConf() };
   let raw; try { raw = fs.readFileSync(CONFIG_FILE, 'utf8'); } catch { console.log(`config ${CONFIG_FILE}：没有这个文件，用默认值`); return def; }
   try {
     const c = JSON.parse(raw);
     if (!c || typeof c !== 'object' || Array.isArray(c)) throw new Error('不是一个 JSON 对象');
-    for (const k of ['autoTrust', 'codex', 'droid', 'antigravity', 'autoTidy', 'tidyJudge']) if (k in c && typeof c[k] !== 'boolean') throw new Error(k + ' 要是 true 或 false');
+    for (const k of ['autoTrust', 'codex', 'droid', 'antigravity', 'antigravityAuto', 'autoTidy', 'tidyJudge', 'autoTier']) if (k in c && typeof c[k] !== 'boolean') throw new Error(k + ' 要是 true 或 false');
     const accounts = parseAccounts(c.accounts);
     // 没选账号时开哪个号（总管 11/17 17:3x）：只认 accounts 里登记过的 id；写错和别的键一样整份不用，不悄悄退回钥匙串当前登录的号
     if ('defaultAccount' in c && !accounts.some((a) => a.id === c.defaultAccount)) throw new Error('defaultAccount 要是 accounts 里登记过的 id');
     const defaultAccount = c.defaultAccount || '';
-    // 判官（judge、自动续跑的小模型）用哪个号（总管 11/20 23:1x 定朋友号）：只认登记过的 id，规矩同 defaultAccount；不写就跟 defaultAccount，两个都没有才是钥匙串当前登录的号
+    // 判官（judge、自动续跑的小模型）用哪个号（11/20 定）：只认登记过的 id，规矩同 defaultAccount；不写就跟 defaultAccount，两个都没有才是钥匙串当前登录的号
     if ('judgeAccount' in c && !accounts.some((a) => a.id === c.judgeAccount)) throw new Error('judgeAccount 要是 accounts 里登记过的 id');
     const judgeAccount = c.judgeAccount || '';
+    const judgeModel = judgeModelOf(c.judgeModel);
+    if ('judgeModel' in c && judgeModel !== c.judgeModel) console.log(`config ${CONFIG_FILE}：judgeModel 不像模型名，判官照旧用 ${judgeModel}`);
     const gemini = parseGemini(c.gemini);              // 写错只关这一项（同 remote / apns），不连累整份
     const geminiLedgers = parseGeminiLedgers(c.geminiLedgers);   // 同上
+    const anthropicLedgers = parseGeminiLedgers(c.anthropicLedgers, 'anthropicLedgers');   // 同上（11/28 顶栏 Claude API 余额）
     const lp = parseLimitsPin(c.limitsPin); if (lp.error) console.log(`config ${CONFIG_FILE}：limitsPin 不用（${lp.error}），额度收起时照默认钉住`);   // 顶栏额度收起时钉住哪几条（11/24 ng 车）：写错只关这一项
     const vh = parseVoiceHotwords(c.voiceHotwords); if (vh.error) console.log(`config ${CONFIG_FILE}：voiceHotwords 不用（${vh.error}），录音转文字只用默认热词`);   // 录音转文字追加的热词（私人的词放这里，不进代码；11/27 FIX-1）：写错只关这一项
     // 默认号到顶才退回哪个号（11/22 Khalil：「我之后新建的任务开到主号」）：写错只关这一项，不连累整份（同 remote / apns）
     const fbr = parseFallback(c.accountFallback, accounts, defaultAccount);
     if (fbr.error) console.log(`config ${CONFIG_FILE}：accountFallback 不用（${fbr.error}），默认号到顶也不退`);
+    // 没明说账号的新任务按额度挑号（12/20）：写错只关这一项，退回 defaultAccount + accountFallback 的老规矩
+    const aur = parseAcctAuto(c.accountAuto, accounts);
+    if (aur.error) console.log(`config ${CONFIG_FILE}：accountAuto 不用（${aur.error}），没选账号的新任务照旧开默认号`);
     const update = parseUpdateConf(c);                 // updateCheck / autoUpdate 不是布尔就抛：整份不用，和 autoTrust 这些键一样
     const org = parseOrg(c.org);
     const auto = parseAutoConfig(c.autoContinue);
     const r = useRules({ projects: c.projects, neutral: c.neutral, roots: c.roots });
+    const wkc = parseWorksConf(c.works, r.list); if (wkc.error) console.log(`config ${CONFIG_FILE}：works 不用（${wkc.error}），「作品」照旧一个窗口归一个项目`);   // 「作品」归到哪几个大项目（12/24），写错只关这一项
+    const relay = parseRelayConf(c.relay); if (relay.error) console.log(`config ${CONFIG_FILE}：relay 不用（${relay.error}），窗口之间转发关着`);   // 窗口之间转发：写错只关这一项（同 limitsPin），不连累整份
+    const arch = parseArchiveConf(c, HOME); for (const e of arch.errors) console.log(`config ${CONFIG_FILE}：${e}`);   // 归档只留 N 天、冷盘：写错只关这一项（同 relay）
     CONFIG_OK = true;
-    console.log(`config ${CONFIG_FILE}：${r.list.length} 个项目，autoTrust=${c.autoTrust === true}，codex=${c.codex === true}，droid=${c.droid === true}，antigravity=${c.antigravity === true}，autoTidy=${c.autoTidy === true}，tidyJudge=${c.tidyJudge === true}，accounts=${accounts.length}，defaultAccount=${defaultAccount || '无'}，judgeAccount=${judgeAccount || '跟 defaultAccount'}，gemini=${gemini ? '开' : '无'}，geminiLedgers=${geminiLedgers.length}，accountFallback=${fbr.fb ? `${fbr.fb.to}@${fbr.fb.at}%` : '无'}，limitsPin=${lp.pin ? lp.pin.length : '默认'}，voiceHotwords=${vh.list.length}，org.chief=${org.chief || '无'}，org.seats=${Object.keys(org.seats).length}${org.seatsBad ? `（丢掉 ${org.seatsBad} 条写错的）` : ''}，autoContinue=${auto.on ? `on(周<${auto.weekMax}% 5h<${auto.fiveMax}% 连续≤${auto.maxRun})` : 'off'}`);   // 检查新版本是开是关另有一行 update …（见下面 updater）
-    return { autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, accounts, defaultAccount, judgeAccount, gemini, geminiLedgers, accountFallback: fbr.fb, voiceHotwords: vh.list, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns), limitsPin: lp.pin, reviewBatchSec: parseReviewBatch(c.reviewBatchSec) };   // remote / apns / limitsPin / reviewBatchSec 写错各自关闭（回默认），不抛
+    console.log(`config ${CONFIG_FILE}：${r.list.length} 个项目，autoTrust=${c.autoTrust === true}，codex=${c.codex === true}，droid=${c.droid === true}，antigravity=${c.antigravity === true}，antigravityAuto=${c.antigravityAuto === true}，autoTidy=${c.autoTidy === true}，tidyJudge=${c.tidyJudge === true}，autoTier=${c.autoTier === true}，accounts=${accounts.length}，defaultAccount=${defaultAccount || '无'}，judgeAccount=${judgeAccount || '跟 defaultAccount'}，judgeModel=${judgeModel}，gemini=${gemini ? '开' : '无'}，geminiLedgers=${geminiLedgers.length}，anthropicLedgers=${anthropicLedgers.length}，accountFallback=${fbr.fb ? `${fbr.fb.to}@${fbr.fb.at}%` : '无'}，accountAuto=${aur.auto ? aur.auto.order.map((id) => `${id}@${aur.auto.line[id]}%${aur.auto.hard.includes(id) ? '硬' : ''}`).join('>') + (aur.auto.api ? '（含接口）' : '') + (aur.auto.judge ? '（含判官）' : '') : '无'}，limitsPin=${lp.pin ? lp.pin.length : '默认'}，voiceHotwords=${vh.list.length}，relay=${relay.on ? `on(owner=${relay.owner})` : 'off'}，org.chief=${org.chief || '无'}，org.seats=${Object.keys(org.seats).length}${org.seatsBad ? `（丢掉 ${org.seatsBad} 条写错的）` : ''}，org.standing=${Object.keys(org.standing).length}${org.standingBad ? `（丢掉 ${org.standingBad} 条写错的）` : ''}，autoContinue=${auto.on ? `on(周<${auto.weekMax}% 5h<${auto.fiveMax}% 连续≤${auto.maxRun})` : 'off'}`);   // 检查新版本是开是关另有一行 update …（见下面 updater）
+    return { autoTrust: c.autoTrust === true, codex: c.codex === true, droid: c.droid === true, antigravity: c.antigravity === true, antigravityAuto: c.antigravityAuto === true, autoTidy: c.autoTidy === true, tidyJudge: c.tidyJudge === true, autoTier: c.autoTier === true, accounts, defaultAccount, judgeAccount, judgeModel, gemini, geminiLedgers, anthropicLedgers, accountFallback: fbr.fb, accountAuto: aur.auto, voiceHotwords: vh.list, works: wkc, org, auto, update, remote: parseRemote(c.remote), apns: parseApns(c.apns), limitsPin: lp.pin, reviewBatchSec: parseReviewBatch(c.reviewBatchSec), relay, archive: arch };   // remote / apns / limitsPin / reviewBatchSec 写错各自关闭（回默认），不抛
   } catch (e) { useRules(); console.log(`config ${CONFIG_FILE}：读不了（${e.message}），用默认值`); return def; }
 })();
 
@@ -480,7 +546,10 @@ let TMUX_BIN = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'
 // tmux 一律按会话找它住的那台：枚举时记下「会话名 → 套接字」；表里没有（刚开出来、枚举还没轮到）就看 tmux/<名字>.sock 在不在，不在才是老的 tmux.sock
 const sockOf = new Map();
 const sockFor = (name) => sockOf.get(name) || (fs.existsSync(sockPath(name)) ? sockPath(name) : TMUX_SOCKET);
-const tmuxAt = (sock, args, opt) => run(TMUX_BIN, ['-S', sock, ...args], { ...opt, env: TMUX_ENV });
+// -u：这一次的 tmux 客户端按 UTF-8 输出。服务环境里没有 UTF-8 locale（LC_ALL / LC_CTYPE / LANG 都不含 UTF-8）时，tmux 客户端会把 -F 格式输出里的 Tab 和中文
+// 都换成 _（12/3 私有套接字实测 3.7c：list-panes 出来是 _______%0），窗格认不出、归档报「不是 Claude Code」。-u 只管这一次调用的客户端，不进窗口环境
+// （实测带 -u 开的会话里没有 LANG / LC_*），所以不碰「不改脑子」。capture-pane -p、load-buffer、send-keys -l 不带 -u 也原样，一起带上省得分辨。
+const tmuxAt = (sock, args, opt) => run(TMUX_BIN, ['-u', '-S', sock, ...args], { ...opt, env: TMUX_ENV });
 const tmuxFor = (name, args, opt) => tmuxAt(sockFor(name), args, opt);
 // 旧写法 tmux([... '-t', 会话名 ...]) 照样能用：按 -t 后面的会话名找它住的那台（别的补丁、自动续跑还在用这个写法；[7e-2] 的会话开在它自己那台上，守着这一条）。
 // 认不出会话名（没有 -t，或 -t 是 %窗格 / $会话号 / @窗口号）的打到老的 tmux.sock 并记一行：新代码别再用这个写法，用 tmuxFor(名字, …) / tmuxAt(套接字, …)
@@ -514,6 +583,8 @@ const SETTLE_MS = Number(process.env.CCBOARD_SETTLE_MS || 2000);
 const RESPAWN_MS = Number(process.env.CCBOARD_RESPAWN_MS || 3000);
 const GONE_RE = /can't find session|no server running|\(No such file or directory\)|server exited unexpectedly|no current target/;
 const GONE_MSG = '会话一开就退了（claude 可能正在更新），重开一次也没起来，过一会儿再试';
+// 用这次重试的命令判断。别的窗口也能刷新 claudeBin。
+const claudeGoneMessage = bin => path.isAbsolute(bin) ? GONE_MSG : '找不到 claude：服务的 PATH 里没有，常见安装位置也没有（看 server.log 的 claude 行）';
 // 在它自己那台上开会话。-D 会关掉 exit-empty：开完再打开，会话结束（他 /exit）那台 tmux 就自己退，不留空服务器（会话先退了再打开也一样会退，11/16 实测）
 async function openSession(name, args) {
   const sv = await startServer(name);
@@ -636,6 +707,7 @@ function isToolResult(d) {
 }
 // 是不是用户本人打的字（不是别的 agent 发来的、不是斜杠命令、不是任务通知）
 function isHuman(d, text) {
+  if (isRelayText(text)) return false;                // 别的窗口经总控台转来的（relay.mjs），终端里看着像他打的
   if (d.origin) return d.origin.kind === 'human';
   if (d.turnOrigin) return d.turnOrigin === 'human';
   return !/^\s*</.test(text);
@@ -698,6 +770,10 @@ function apply(st, d, off) {
         if (st.ask && d.message.content.some((x) => x && x.tool_use_id === st.ask.id)) st.ask = null;
         st.lastAt = d.timestamp; return;
       }
+      if (st.idleSubs) {                                   // 收到「闲下来通知」：订阅都算了结（认不出是哪一个，宁可多清：漏判只会让 E13 少拦一次，其余条件照样在）
+        const c = d.message && d.message.content, txt = typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => (x && typeof x.text === 'string' ? x.text : '')).join(' ') : '';
+        if (/Cross-session idle notice/.test(txt)) st.idleSubs = null;
+      }
       if (d.origin && d.origin.kind === 'peer') {          // 别的窗口发来的话
         st.inKw = false; st.kwN = 0; st.kwErr = false;       // 有人说话了：保温从头数
         const p = notePeer(st, d);                         // 每条都记到发信人名下（架构视图：谁在给它派活）
@@ -717,12 +793,14 @@ function apply(st, d, off) {
         if (st.open) { st.halt = { kind: 'interrupt', text: '', at: d.timestamp }; st.open = false; st.ask = null; }
         st.lastAt = d.timestamp; return;
       }
-      if (!isHuman(d, text)) {
+      const kind = turnKind(text, isHuman(d, text));        // 别的窗口经总控台转来的（relay.mjs）：和他本人一样开新的一轮，但这一轮是别的窗口开的
+      if (!kind) {
         if (!/^\s*<(command-|local-command)/.test(text)) { st.turnAt = d.timestamp; st.steps = 0; st.open = true; }   // halt 不清：被后台通知叫醒不等于它真的往下走了
         return;
       }
       st.prompt = cleanPrompt(text); st.promptAt = d.timestamp; st.turnAt = d.timestamp;
       if (isAutoPrompt(text)) { st.turnBy = 'auto'; st.turnPeer = null; }   // 总控台自动续跑发的：卡片上照样显示，但不算他本人说的话（不计轮数、架构视图不算他接手）
+      else if (kind === 'relay') { st.turnBy = 'peer'; st.turnPeer = null; }      // 转发的：这次交付是回给别的窗口的，不计他说了几轮；卡片上的「转发自」由界面从抬头里取
       else {
         st.nHuman++; st.turnBy = 'human'; st.turnPeer = null;
         st.human = { n: st.nHuman, last: Date.parse(d.timestamp) || 0 };   // 架构视图：他本人开了几轮、最近一轮什么时候（他接连说话 = 他把这个窗口接过去了）
@@ -772,6 +850,10 @@ function apply(st, d, off) {
           if (WRITE_TOOLS.test(b.name) && b.input) noteWrite(st, b.input.file_path || b.input.notebook_path, d.timestamp);   // 这一轮改了哪些文件 + 撞车提示（记录里的时间）
           if (b.name === 'Bash' && b.input) for (const dir of bashWriteDirs(b.input.command, d.cwd)) noteWriteDir(st, dir, d.timestamp);   // Bash 里的 git / 重定向 / cp：只进撞车
           if (b.name === 'AskUserQuestion' || b.name === 'ExitPlanMode') st.ask = { id: b.id, name: b.name, input: b.input || {} };
+          if (b.name === 'SendMessage' && b.input) {        // 闲窗口停放（影子）：它自己给别的窗口发过话（E5），订了谁的「闲下来通知」（E13）
+            const t = Date.parse(d.timestamp) || 0; if (t > (st.sentAt || 0)) st.sentAt = t;
+            if (b.input.notify_when_idle === true && typeof b.input.to === 'string') { if (!st.idleSubs) st.idleSubs = new Map(); if (st.idleSubs.size < 50) st.idleSubs.set(b.input.to.trim().slice(0, 200), t); }
+          }
         }
       }
       st.lastAt = d.timestamp;
@@ -1065,7 +1147,7 @@ function applyCodex(st, d, off) {
   } else if (d.type === 'response_item') {
     if (p.type === 'message' && p.role === 'user') {
       const text = codexText(p.content);
-      if (text.trim() && !codexInjected(text)) { st.prompt = cleanPrompt(text); st.promptAt = d.timestamp; st.nHuman++; if (!st.firstPrompt) st.firstPrompt = st.prompt; }
+      if (text.trim() && !codexInjected(text)) { st.prompt = cleanPrompt(text); st.promptAt = d.timestamp; if (!isRelayText(text)) st.nHuman++; if (!st.firstPrompt) st.firstPrompt = st.prompt; }
       if (text.trim() && !codexInjected(text)) newTurnWrites(st, off);   // 他说了新的一句：「这一轮改了哪些文件」从这里重新数
     } else if (p.type === 'message' && p.role === 'assistant') {
       const text = codexText(p.content);
@@ -1219,7 +1301,7 @@ function readTurns(file, want) {
         kw = false;
         if (isInterrupt(text)) open = false;
         else if (isHuman(d, text) || (!(d.origin && d.origin.kind === 'peer') && !/^\s*<(command-|local-command)/.test(text))) open = true;   // 他开了一轮、后台通知叫醒它；别的窗口的话和斜杠命令不动（apply() 也不动）
-        if (isHuman(d, text) && !isInterrupt(text)) { cur = { prompt: cleanPrompt(text), at: d.timestamp, results: [], steps: 0 }; turns.push(cur); finalId = null; }
+        if (turnKind(text, isHuman(d, text)) && !isInterrupt(text)) { cur = { prompt: cleanPrompt(text), at: d.timestamp, results: [], steps: 0 }; turns.push(cur); finalId = null; }
       } else if (d.type === 'assistant' && cur && d.message && Array.isArray(d.message.content) && d.message.model !== '<synthetic>') {
         const m = d.message, final = m.stop_reason === 'end_turn' || m.stop_reason === 'stop_sequence';
         for (const b of m.content) {
@@ -1248,25 +1330,98 @@ let sessionsScanned = false;           // 启动恢复须等会话登记至少�
 let allSessions = [];    // 所有活着的会话
 let otherCount = 0;
 let notices = [];        // 给界面弹一次的提示
+const waiters = new Set(); let pokeT = null;   // 挂着的长轮询（/api/state?wait=，见 stateWait）；放在前面：启动时的第一次扫描就会 pokeState
 
-let archive = { items: {} };
-try { const a = JSON.parse(fs.readFileSync(ARCHIVE_FILE, 'utf8')); if (a && a.items) archive = a; } catch {}
+function readDataFile(file) {
+  try { return { text: fs.readFileSync(file, 'utf8') }; }
+  catch (e) { return { code: e.code || 'read' }; }
+}
+const p2 = (n) => String(n).padStart(2, '0');
+function fileStamp(at) {
+  const d = new Date(at);
+  return d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
+}
+const archiveRead = classifyArchive(readDataFile(ARCHIVE_FILE));
+let archiveBad = null;
+if (archiveRead.state === 'bad') {
+  archiveBad = { why: archiveRead.why, copy: null };
+  if (!READONLY) try {
+    const dest = ARCHIVE_FILE + '.bad-' + fileStamp(Date.now()) + '-' + process.pid;
+    fs.copyFileSync(ARCHIVE_FILE, dest, fs.constants.COPYFILE_EXCL);
+    archiveBad.copy = path.basename(dest);
+  } catch (e) { console.error('archive copy', e.code); }
+}
+const archive = archiveRead.data || { items: {} };
 // 一起退出的记录（P0-0）：{ 编号: { id, at, last, sids, state, done, failed, … } }。读进来先核形状，坏的丢掉
 archive.crashes = Object.fromEntries(Object.entries(archive.crashes && typeof archive.crashes === 'object' && !Array.isArray(archive.crashes) ? archive.crashes : {})
   .filter(([k, c]) => c && typeof c === 'object' && c.id === k && Number.isFinite(c.at) && Array.isArray(c.sids) && Array.isArray(c.failed) && Number.isFinite(c.done)));
-function saveArchive() { if (READONLY) return; const tmp = ARCHIVE_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(archive, null, 1)); fs.renameSync(tmp, ARCHIVE_FILE); }
+// 旧版把静默绑在最近十起历史上。升级时只接管最后一次重启的名单。
+if (!Array.isArray(archive.rebootPause?.sids) || typeof archive.rebootPause.id !== 'string') {
+  delete archive.rebootPause;
+  const last = Object.values(archive.crashes).filter(c => c.reboot).sort((a, b) => b.at - a.at)[0];
+  if (last?.quiet) archive.rebootPause = { id: last.id, sids: [...last.sids] };
+}
+const archiveBlocked = archiveBad && !archiveBad.copy ? '归档原件没能另存，已停止写入' : null;
+function saveSynced(file, data) {
+  const tmp = file + '.tmp', bytes = Buffer.from(JSON.stringify(data, null, 1));
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    for (let i = 0; i < bytes.length;) {
+      const n = fs.writeSync(fd, bytes, i, bytes.length - i);
+      if (!n) throw new Error('写入中断');
+      i += n;
+    }
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+  fs.renameSync(tmp, file);
+}
+function saveArchive() {
+  if (READONLY) return;
+  // 手动操作在改动前回错。后台扫描保留内存结果，不能覆盖坏件。
+  if (archiveBlocked) { console.error('archive save', archiveBlocked); return; }
+  saveSynced(ARCHIVE_FILE, archive);
+  if (unsavedBatch && archive.crashes[unsavedBatch]) {
+    unsavedBatch = null;
+    liveReady = true;
+    if (rebootNote?.why === 'save') rebootNote = null;
+  }
+}
 const stopTimers = new Map();
-const processed = new Map();   // 你点过「审完了」的：sid → { at: 那一次交付的时间, seenAt: 服务第一次知道的时间 }。界面发来，落盘 processed.json；不在墙上的会话由 watchTidy 清掉
+const processed = new Map();   // 你点过「审完了」的：sid → { at: 那一次交付的时间, seenAt: 服务第一次知道的时间 }。界面发来，落盘 processed.json；离墙太久的由 sweepProcessed 清掉
 // 落盘：线上服务一天会重启好几次（数 server.log 的 tmux -S 启动行就知道）。只在内存的话，手机上点的「审完了」、重启时手机又没开着，
 // Mac 上那几张就回到待审阅，直到手机再打开重发。读回来的 seenAt 记成起服务的时刻：自动收工的 fast 线从这时起再等 10 分钟，和以前靠页面重发时一样，不会因为落盘收得更早
 const PROCESSED_FILE = path.join(DATA, 'processed.json'), PROC_T0 = Date.now();
+// 上过墙的（wall）离开墙以后还留这么久：窗口关掉重开（换模型、换号、接回）时会话会离墙几秒，以前当场就删，回来以后手机上又成了待审阅，
+// 电脑靠自己的 ccb_done 照旧算处理过，两边对不上（12/21 Khalil：手机 7 件、电脑 2 件；那天下午重开过的 7 张全丢了）
+const PROC_KEEP_MS = Number(process.env.CCBOARD_PROC_KEEP_MS) || 7 * 86400000;
 try {
   const j = JSON.parse(fs.readFileSync(PROCESSED_FILE, 'utf8'));
-  if (j && typeof j === 'object' && !Array.isArray(j)) for (const [k, at] of Object.entries(j)) if (/^[\w-]{8,64}$/.test(k) && typeof at === 'string') processed.set(k, { at, seenAt: PROC_T0 });
+  if (j && typeof j === 'object' && !Array.isArray(j)) for (const [k, at] of Object.entries(j)) if (/^[\w-]{8,64}$/.test(k) && typeof at === 'string') processed.set(k, { at, seenAt: PROC_T0, wall: true, away: j._away && j._away[k] > 0 ? Number(j._away[k]) : 0, click: j._click && j._click[k] > 0 ? Number(j._click[k]) : 0, back: !!(j._back && j._back[k]) });
 } catch {}
+// 每拍扫一遍。away = 从什么时候起不在墙上；上过墙的变了就存盘（processed.json 的 _away），不然服务一重启 7 天从头数，一天重启好几次就永远删不掉。从没上过墙的照旧当场删（页面载入时把 ccb_done 整份发来，里面几百个早就归档了的）；
+// 回到墙上：标记照旧算（手机和电脑都不再冒出来）；自动收工另看 click 和 back（tidyDue 的 fast 线）。back = 点过以后离墙超过 1 分钟又回来，存盘（_back）：
+// 同一个进程里 /clear 走开又 /resume 回来、旧窗格被领回，进程启动时刻都不变，只能从离墙认；读会话漏一两拍只有几秒，不算
+function sweepProcessed(live, now) {
+  let ch = 0;
+  for (const [k, p] of processed) {
+    if (live.has(k)) { if (p.away) { if (now - p.away > 60000) p.back = true; p.away = 0; p.seenAt = now; ch++; } p.wall = true; continue; }
+    if (!p.away) { p.away = now; ch++; }
+    if (!p.wall || now - p.away > PROC_KEEP_MS) { processed.delete(k); ch++; }
+  }
+  if (ch) saveProcessed();
+}
+// 记一笔「审完了」。click = 服务第一次收到这一笔的时刻（存盘，processed.json 的 _click）：自动收工拿它和窗口进程的启动时刻比，点过之后又重开过的不走 10 分钟线。
+// 同一笔重发（页面载入、服务重启）不动它；又交付一次、或撤销了重点，才是新的一笔
+function markProcessed(sid, at, now, onWall) {
+  const prev = processed.get(sid); if (prev && prev.at === String(at)) return false;
+  processed.set(sid, { at: String(at), seenAt: now, click: now, wall: !!(prev && prev.wall) || onWall.has(sid) }); return true;
+}
 function saveProcessed() {
   if (READONLY) return;
-  const out = {}; for (const [k, p] of processed) out[k] = p.at;
+  const out = {}, away = {}, click = {}, back = {}; for (const [k, p] of processed) { out[k] = p.at; if (p.away) away[k] = p.away; if (p.click) click[k] = p.click; if (p.back) back[k] = 1; }
+  if (Object.keys(back).length) out._back = back;
+  if (Object.keys(click).length) out._click = click;
+  if (Object.keys(away).length) out._away = away;      // 键名不到 8 个字符、值不是字符串：老版本的服务读到会跳过，回滚也不丢别的
   try { const tmp = PROCESSED_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(out)); fs.renameSync(tmp, PROCESSED_FILE); } catch (e) { console.log(`processed ${new Date().toISOString()} 写不进 processed.json：${e.message}`); }
 }
 // /api/state 的 processed：{ sid: 那一次交付的时间 }。只给墙上的、记的时间和它现在的 resultAt 对得上的（它又交付了一次，旧的那笔就不算）；
@@ -1283,7 +1438,6 @@ let agents = {};
 try { agents = JSON.parse(fs.readFileSync(AGENTS_FILE, 'utf8')) || {}; } catch {}
 function saveAgents() { if (READONLY) return; const tmp = AGENTS_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(agents, null, 1)); fs.renameSync(tmp, AGENTS_FILE); }
 const codexTracks = new Map();
-const p2 = (n) => String(n).padStart(2, '0');
 function findRollout(a) {                                  // 启动之后新出现的、文件夹对得上的那份记录
   const claimed = new Set(Object.values(agents).map((x) => x.rollout).filter(Boolean));
   for (const off of [0, 86400000]) {
@@ -1333,8 +1487,19 @@ function codexSessions(seen) {
 // 开窗口（模型 / 强度经 --settings，见 newDroid）、墙上的忙 / 闲、接回归档。没有额度、档位、账号、派活单。忙 / 闲只看记录：最后一条 agent_turn_outcome = 闲，之后又来了他的话 = 忙；屏幕只读选择框
 const DROID_HOME = path.join(HOME, '.factory');
 const DROIDS_FILE = path.join(DATA, 'droids.json');   // 总控台起的 Droid 会话：tmux 名 → {cwd, at, prompt, sid, file, auto}。在数据目录里，关着也读：以前起的 Droid 窗格不当成「启动中」
+// 登记读进来时 at 不是有限数字的改成读入的时间（agy.mjs 的 fixRegAt），从这时起照常走宽限；改前这种登记永远不删
+function fixAtOnLoad(kind, regs, save) {
+  const fixed = fixRegAt(regs, Date.now());
+  for (const [k, v] of fixed) console.log(`${kind}-at ${new Date().toISOString()} ${String(k).slice(0, 40)} 登记的 at 不是数字（${String(JSON.stringify(v)).slice(0, 40)}），改成读入的时间`);
+  if (fixed.length) try { save(); } catch (e) { console.error(kind + '-at', e); }
+}
+// Droid / Antigravity 窗口每拍在不在（pruneWins 写，droidSessions / agySessions / pendingLaunches 读）
+let droidBeat = {}, agyBeat = {};
+let paneOff = new Map();   // 名字 → 下墙时它的 pid（0 = 列表里本来就没有）：登记删了以后窗格还沿用在列表里（那台一直超时）也不当成「启动中」
+const offHas = (pane) => { const p = paneOff.get(pane.name); return p !== undefined && (p === 0 || p === pane.pid); };
 let droids = {};
 try { droids = JSON.parse(fs.readFileSync(DROIDS_FILE, 'utf8')) || {}; } catch {}
+fixAtOnLoad('droid', droids, saveDroids);
 function saveDroids() { if (READONLY) return; const tmp = DROIDS_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(droids, null, 1)); fs.renameSync(tmp, DROIDS_FILE); }
 const droidTracks = new Map();
 // Droid 的模型和强度（--settings 文件）：开窗口时给了才写，记在 droids.json；卡片上的模型以 Factory 自己记的 <会话号>.settings.json 为准（它会把请求的模型名换掉）
@@ -1430,7 +1595,8 @@ const droidText = (c) => (Array.isArray(c) ? c.filter((x) => x && x.type === 'te
 // 他的话：真 Droid 1.23.0 会把任务里的 <system-reminder> 标签转义成 &lt;system-reminder&gt; 再存（11/27 实测：别的 & < > 引号都原样存，只转这个标签），
 // 总控台在主目录开窗时附的找文件夹说明就成了 &lt;…&gt;，cleanPrompt 去不掉，认领时第一句话对不上任务。只还原这一个标签再交给 cleanPrompt
 const droidClean = (t) => cleanPrompt(String(t || '').replace(/&lt;(\/?)system-reminder&gt;/g, '<$1system-reminder>'));
-const droidHuman = (m, c) => m.role === 'user' && m.visibility !== 'llm_only' && !c.some((x) => x && x.type === 'tool_result') && droidText(c).trim() !== '';
+// Droid 自己的系统提示（额度用完 / 恢复、换模型）也记成 role user，带 systemNotice: true、visibility: 'user_only'。不是他的话：不开新的一轮、不清掉这一轮的交付（见过最后一句话之后插了一条额度恢复的提示，手机上那一轮的交付就没了）
+const droidHuman = (m, c) => m.role === 'user' && m.visibility !== 'llm_only' && m.visibility !== 'user_only' && m.systemNotice !== true && !c.some((x) => x && x.type === 'tool_result') && droidText(c).trim() !== '';
 const DROID_EDIT = /^(Edit|Create|MultiEdit|ApplyPatch|Write)$/;
 function applyDroid(st, d) {
   const ts = typeof d.timestamp === 'string' ? d.timestamp : null;
@@ -1439,7 +1605,7 @@ function applyDroid(st, d) {
     if (m.role === 'user' && m.visibility !== 'user_only') {   // 只给人看的（本地命令的输出）不叫醒模型，后面不会有 outcome，不算开了一轮
       if (droidHuman(m, c)) {
         st.turnAt = ts; st.steps = 0; st.note = null; st.tool = null; st.done = false; st.lastText = null; st.halt = null;
-        st.prompt = droidClean(droidText(c)); st.promptAt = ts; st.nHuman++; if (!st.firstPrompt) st.firstPrompt = st.prompt;
+        st.prompt = droidClean(droidText(c)); st.promptAt = ts; if (!isRelayText(st.prompt)) st.nHuman++; if (!st.firstPrompt) st.firstPrompt = st.prompt;   // 转发来的话照样上卡片，不算他说了几轮
       }
       st.busy = true;
     } else if (m.role === 'assistant') {
@@ -1473,17 +1639,19 @@ function droidSessions(seen) {
   const out = []; let dirty = false;
   for (const [name, a] of Object.entries(droids)) {
     const pane = panes.find((x) => x.name === name);
-    if (!pane) { if (panesAt > a.at + 6000) { delete droids[name]; droidAmbig.delete(name); dropDroidSettings(a.settings); if (a.sid) droidTracks.delete(a.sid); dirty = true; } continue; }
+    if (!pane || offHas(pane)) continue;   // 这一拍不上墙；登记删不删由 pruneWins 定
     if (!a.file) {
       const f = a.sid ? { file: droidFileOf(a.sid, a.cwd), sid: a.sid } : findDroidSession(a, name);
       if (!f || !f.file) continue;
       droidAmbig.delete(name);
       a.file = f.file; a.sid = f.sid; dirty = true;
     }
+    if (a.restored && archivedClaim(name, a.sid)) continue;   // 按日志领回、后来才认出记录的：是归档里的就不上墙
     let tr = droidTracks.get(a.sid);
     if (!tr) { tr = new Track(a.sid, a.cwd, a.file, true); droidTracks.set(a.sid, tr); }
     try { tr.refresh(); } catch {}
     const st = tr.st; seen.add(a.sid);
+    if (!a.prompt && st.firstPrompt) { a.prompt = st.firstPrompt; dirty = true; }   // 空会话：他在终端里补的第一句当标题，记进 droids.json
     const first = a.prompt || st.firstPrompt || 'Droid 会话';
     const ws = waitScreens.get(name);
     const o = { sid: a.sid, provider: 'droid', pid: pane.pid, cwd: a.cwd, startedAt: a.at, status: ws && ws.dialog ? 'waiting' : st.busy ? 'busy' : 'idle', statusAt: null,
@@ -1508,14 +1676,149 @@ const AGY_DIR = path.join(DATA, 'agy');                  // 每个窗口的 --se
 const AGYS_FILE = path.join(DATA, 'agys.json');          // 总控台起的 agy 窗口：tmux 名 → {cwd, at, prompt, cid, file, model, sent}。关着也读：以前起的窗格不当成「启动中」
 let agys = {};
 try { agys = JSON.parse(fs.readFileSync(AGYS_FILE, 'utf8')) || {}; } catch {}
+fixAtOnLoad('agy', agys, saveAgys);
 function saveAgys() { if (READONLY) return; const tmp = AGYS_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(agys, null, 1)); fs.renameSync(tmp, AGYS_FILE); }
 const agyTracks = new Map();
 const isAgyFile = (f) => typeof f === 'string' && f.startsWith(AGY_HOME + '/');
 const agyTapFile = (name) => path.join(AGY_DIR, name + '.tap.json');
 const agySetFile = (name) => path.join(AGY_DIR, name + '.settings.json');
 function readAgyTap(name) { try { return JSON.parse(fs.readFileSync(agyTapFile(name), 'utf8')); } catch { return null; } }
+function ensureAgySettings(name) {   // 领回的窗格补回本窗口的设置文件（dropAgyFiles、下一次接回都认这个路径）
+  if (READONLY || fs.existsSync(agySetFile(name))) return;
+  try { fs.mkdirSync(AGY_DIR, { recursive: true }); fs.writeFileSync(agySetFile(name), JSON.stringify(agySettings(process.execPath, path.join(DIR, 'agy.mjs'), agyTapFile(name)))); } catch {}
+}
+// 领回登记丢了的窗格之前先问归档：会话号（或日志里只记的前 8 位）是归档 / 删掉过的那条，或归档记着这个窗格名，一律不领回，要他自己点「接回」。
+// 放行的只有「正接回到这个窗格」的那一条（state restoring、tmux 是它、会话号也对得上），和还在 8 秒撤销期里的 archiving（卡片照旧在墙上，到点 stopSession 要从墙上找到它）
+function archivedClaim(name, id, prefix) {
+  const hit = (k) => typeof k === 'string' && (id ? k === id : !!prefix && k.startsWith(prefix));
+  if ((archive.dropped || []).some((x) => x && hit(x.sid))) return true;
+  for (const [k, it] of Object.entries(archive.items)) {
+    if (!it || it.state === 'archiving') continue;
+    if (it.state === 'archived' && it.lost) continue;   // 记成「进程退出」的：窗格其实还活着（卡片一时没读出来），就该领回；真退出的窗格本来就不在，领不到
+    if (it.state === 'restoring' && it.tmux === name) { if (!hit(k)) return true; }
+    else if (hit(k) || it.tmux === name) return true;
+  }
+  return false;
+}
+// 登记丢了的活窗格（旧版一拍找不到就删过登记）能不能领：总控台起的名字、活着、这一拍在、三家登记和 Claude / Codex 都不认它
+const orphanPane = (p, claudePanes) => /^ccb-[\w-]+$/.test(p.name) && !offHas(p) && alive(p.pid) && !Object.hasOwn(agys, p.name) && !Object.hasOwn(droids, p.name) && !Object.hasOwn(agents, p.name)
+  && !claudePanes.has(p.name) && !allSessions.some((s) => s.pid === p.pid);
+// 同一段对话有几个活窗格（接回过不止一次、旧的没死，见过一段开出三个、另一段两个）：只领回最新有动静的那个
+// （tmux 的 window_activity，Antigravity 再比 tap 的时间），其余的记一行 *-dup、「启动中」卡片上带 dup，不关：关 Antigravity 窗口只有他本人能点
+const bornAt = (x) => (x.p ? x.p.created : x.created) || 0;
+const newestFirst = (list) => list.sort((a, b) => (b.act - a.act) || (bornAt(b) - bornAt(a)));   // window_activity 只到秒：一样新时后开的那个优先，不由枚举顺序定
+const dupPanes = new Map();   // 窗格名 → { kind: droid | agy | claude | codex, sid, keep }
+function noteDups(kind, sid, keep, names) {
+  for (const n of names) {
+    const was = dupPanes.get(n);
+    if (was && was.keep === keep && was.sid === sid) continue;
+    dupPanes.set(n, { kind, sid, keep });
+    console.log(`${kind}-dup ${new Date().toISOString()} ${n} ${String(sid || '-').slice(0, 8)} 同一段对话领回到 ${keep}，这个窗格不领回、不关`);
+  }
+}
+// 起窗格的命令（tmux 的 pane_start_command，参数里的制表符、换行它自己转义成 \t \n，所以放在 cwd 前面不会拆错）开头的 `<…/droid> --resume <会话号>`：
+// 旧版接回 Droid 不写 `droid … resume` 日志行、归档也不记 was，登记丢了以后只剩这个认得出窗格是哪段对话。
+// 只认开头：任务原文也在 argv 里（Claude 新窗口在最后、Droid 新窗口在 -- 后面），原文里贴的一行「droid --resume X --cwd …」不能把别的窗格认成 X。
+// 总控台接回 Droid 一直是 droidBin, '--resume', sid, '--cwd', dir；路径带空格时 tmux 给它加双引号
+const resumeOf = (cmd) => { const m = /^(?:"[^"]*\/droid"|(?:\S*\/)?droid)\s+--resume\s+([\w-]+)(?=\s|$)/.exec(cmd || ''); return m && SID_RE.test(m[1]) ? m[1] : null; };
+// 这段对话现在登记在哪个还在的窗格上（有就是它在用，孤儿窗格都算重复份）
+function liveHolder(kind, sid) {
+  const reg = kind === 'droid' ? droids : agys, key = kind === 'droid' ? 'sid' : 'cid';
+  return Object.keys(reg).find((k) => reg[k] && reg[k][key] === sid && panes.some((p) => p.name === k && !offHas(p))) || null;
+}
+// cands：[{ kind, p, sid, act, … }]。按会话号分组（认不出会话号的各算各的），每组只把最新有动静的交给 claim；已经有活窗格登记着这段对话的，一个都不领
+function claimNewest(cands, claim) {
+  const groups = new Map();
+  for (const c of cands) { const k = c.kind + ':' + (c.sid || '@' + c.p.name); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(c); }
+  for (const list of groups.values()) {
+    const held = list[0].sid ? liveHolder(list[0].kind, list[0].sid) : null;
+    newestFirst(list);
+    const win = held ? null : list[0];
+    if (list[0].sid) noteDups(list[0].kind, list[0].sid, held || win.p.name, list.filter((x) => x !== win).map((x) => x.p.name));
+    if (win) claim(win);
+  }
+}
 function dropAgyFiles(name) { if (READONLY) return; for (const f of [agyTapFile(name), agySetFile(name)]) try { fs.unlinkSync(f); } catch {} }
 const agyOfSid = (sid) => Object.keys(agys).find((k) => agys[k].cid === sid) || null;
+// agyReject 的 human（「只认他本人」那道门）过不过：他本人过；config.json 的 antigravityAuto 打开时别的窗口和总控台的自动化也过（默认关，见 agy.mjs 开头）
+const agyHuman = (human) => human === true || CONFIG.antigravityAuto === true;
+// 关 Antigravity 窗口（「启动中」的取消、墙上的归档）只结束本机进程、不碰 Google 的服务，不归上面那道合规闸管：
+// 他本人照旧直接关；别的窗口照他的话关，要在请求里写 why（他的原话或理由，2–300 字），过了记一行日志「agy … <窗口> close agent why=…」；
+// 没写 why 的照旧拒：总控台的自动收工、清理脚本不会顺手关掉他的窗口。开、发话、点选择框、接回、删归档不在这里，照旧只认他本人。
+// 12/11：旧的 Antigravity 卡也要能让别的窗口代关，不用本人一张张点
+function agyCloseGate(body, human) {
+  if (agyHuman(human)) return { bad: '', why: '' };
+  const why = typeof body.why === 'string' ? body.why.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').replace(/\s+/g, ' ').trim() : '';   // 控制、格式（零宽、方向）字符先换成空格：看不见的 why 不算，日志也切不成两行
+  const n = [...why].length;   // 按字数（码点），一个 emoji 算 1 个字
+  if (n < 2 || n > 300) return { bad: 'Antigravity 窗口只能由他本人从总控台界面停掉；别的窗口照他的话关，请求里要带 why（他的原话或理由，2–300 字），会记进日志', why: '' };
+  return { bad: '', why };
+}
+const agyCloseLog = (what, why) => console.log(`agy ${new Date().toISOString()} ${what} close agent why=${JSON.stringify(why)}`);
+const agySkip = (human) => human !== true && CONFIG.antigravityAuto === true;   // 不是他本人开的窗口跟前没人点「允许」：加 --dangerously-skip-permissions
+// 自动开的 Antigravity 窗口的机械上限（12/9，总管 khalil-4c：常开 antigravityAuto 之前先有一个不靠各窗口自觉的上限；lane.py 读 /api/state 的 agyAuto 照着显示）。
+// 不是他本人开 / 接回的：先现读内存压力（kern.memorystatus_vm_pressure_level），按它定上限（agyAutoCap：1 档 2 个、2 档 1 个，4 档、别的值、读不到、读不懂、超时都是 0，不知道就停）；
+// 再数自动开的、还活着或正在开的有几个，到上限就拒。上限不进 config：不给自动化一个能自己调大的口子。
+// 数和占位必须在调用方的第一个 await 之前同步做完：两个同时来的请求，后一个要数得到前一个的占位。宁多数不少数。
+const AGY_AUTO_CAP = 2, AGY_HOLD_MS = 60000, AGY_VIEW_MS = 30000;
+const agyHolds = new Map();   // 正在开的自动窗口：tmux 名 → 占位的时间。只在内存；launches 里那份在窗格出现之前可能被 pendingLaunches 清掉，所以另记一份
+let agyPressure = { pressure: null, at: null };   // 最近一次读数（/api/state 的 agyAuto 用它）
+const parseVmPressure = (s) => (typeof s === 'string' && /^\s*\d{1,3}\s*$/.test(s) ? Number(s.trim()) : null);
+function readBootId() {
+  if (SANDBOX && process.env.CCBOARD_BOOT_ID_FILE) return parseBootId(readDataFile(process.env.CCBOARD_BOOT_ID_FILE).text);
+  try {
+    const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], { encoding: 'utf8', timeout: 2000 });
+    if (!r.error && r.status === 0) return parseBootId(r.stdout);
+  } catch {}
+  return null;
+}
+function readBootAt() {
+  if (SANDBOX) return parseBootAt(process.env.CCBOARD_BOOT_AT);
+  try {
+    const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.boottime'], { encoding: 'utf8', timeout: 2000 });
+    if (!r.error && r.status === 0) return parseBootAt(r.stdout);
+  } catch {}
+  return null;
+}
+function readVmPressure() {
+  let out = null;
+  if (SANDBOX && process.env.CCBOARD_VMPRESSURE_FILE) { try { out = fs.readFileSync(process.env.CCBOARD_VMPRESSURE_FILE, 'utf8'); } catch {} }   // 只有试验服务认（同 CCBOARD_LOADAVG_FILE）：线上设了也照读 sysctl
+  else try { const r = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_vm_pressure_level'], { encoding: 'utf8', timeout: 2000 }); if (!r.error && r.status === 0) out = r.stdout; } catch {}
+  agyPressure = { pressure: parseVmPressure(out), at: Date.now() };
+  return agyPressure.pressure;
+}
+const agyCmdAuto = (cmd) => String(cmd || '').includes('--dangerously-skip-permissions');   // 登记丢了再领回的窗格：起它的命令带跳过确认 = 自动开的
+function agyAutoOpen(now = Date.now()) {
+  const live = new Set(panes.map((p) => p.name)), n = new Set();
+  for (const k of Object.keys(agys)) if (agys[k] && agys[k].auto === true && live.has(k)) n.add(k);
+  for (const [k, at] of [...agyHolds]) {
+    if (now - at >= AGY_HOLD_MS || (live.has(k) && Object.hasOwn(agys, k) && !agys[k].opening)) agyHolds.delete(k);   // 过了宽限，或窗格已经起来、登记好了（上面按 agys 数）
+    else n.add(k);
+  }
+  for (const [k, L] of launches) if (L && L.provider === 'antigravity' && L.auto === true && !(Object.hasOwn(agys, k) && !agys[k].opening)) n.add(k);   // 正在开、还没登记的
+  return n.size;
+}
+// 上限按内存压力分档（12/9 总管定「丙」）：1 档 AGY_AUTO_CAP（2）个，2 档 1 个，4 档、别的值、读不到 0 个（拒）。
+// 总控台刚启动、还没扫过一遍窗格时也是 0（审查 F1）：panes 还是空的，活着的自动窗口一个都数不到，计数是 0 会放行；同 watchTidy、relayAttempt 里的 !panesAt，不知道就停。
+// 压力和上限的对应只写在这里：闸（agyAutoGate）和 /api/state 的 agyAuto.cap 都用它，lane.py 只看 open 和 cap。no：上限是 0 时拒的原因
+function agyAutoCap(p) {
+  if (p === null) return { cap: 0, no: '读不到内存压力，不开新的自动窗口' };
+  if (!panesAt) return { cap: 0, no: '总控台刚启动、还没数清窗口，稍后再开' };
+  const cap = p === 1 ? AGY_AUTO_CAP : p === 2 ? 1 : 0;
+  return { cap, no: cap > 0 ? '' : '内存压力 ' + p + ' 档，不开新的自动窗口' };
+}
+function agyAutoGate() {
+  const p = readVmPressure(), { cap, no } = agyAutoCap(p);
+  if (no) return no;
+  const n = agyAutoOpen();
+  if (n >= cap) return cap < AGY_AUTO_CAP ? '内存压力 ' + p + ' 档，自动开的 Antigravity 窗口最多 ' + cap + ' 个，已有 ' + n + ' 个' : '自动开的 Antigravity 窗口已有 ' + n + ' 个（上限 ' + cap + '）';
+  return '';
+}
+function agyHold(name, L) { agyHolds.set(name, Date.now()); launches.set(name, { ...L, at: Date.now(), provider: 'antigravity', auto: true }); }
+function agyUnhold(name) { agyHolds.delete(name); const L = launches.get(name); if (L && L.auto === true) launches.delete(name); }
+function agyAutoView() {   // 开关开着时读数旧过 AGY_VIEW_MS 才重读；关着只在头一次读一下（读数的时间不跟着变，只回变过的那套不会每半分钟多给一次 agyAuto）。cap 按这次的读数分档（0 / 1 / 2），没数清窗口时 0
+  if (agyPressure.at === null || (CONFIG.antigravityAuto === true && !(Date.now() - agyPressure.at < AGY_VIEW_MS))) readVmPressure();
+  return { on: CONFIG.antigravityAuto === true, open: agyAutoOpen(), cap: agyAutoCap(agyPressure.pressure).cap, pressure: agyPressure.pressure, at: agyPressure.at };
+}
 const isAgySid = (sid) => !!sid && (!!agyOfSid(sid) || archive.items[sid]?.provider === 'antigravity' || allSessions.some((x) => x.sid === sid && x.provider === 'antigravity'));
 // 开在主目录的（界面新任务都是 ~）：改开在 ~/Projects。agy 的信任名单里只有 ~/Projects（主目录会先弹「信任这个文件夹吗」），它也不认 FOLDER_NOTE 那种附注
 const agyDir = (dir) => (sameDir(dir, HOME) && fs.existsSync(path.join(HOME, 'Projects')) ? path.join(HOME, 'Projects') : dir);
@@ -1529,7 +1832,7 @@ function applyAgy(st, d) {
     if (text) {
       if (st.lastText) { st.result = st.lastText; st.resultAt = st.lastTextAt; }   // 上一轮最后那段话 = 上一轮的交付（它停下来之前他又说了一句也一样）
       st.turnAt = ts; st.steps = 0; st.note = null; st.tool = null; st.done = false; st.lastText = null; st.lastTextAt = null; st.halt = null;
-      st.prompt = text; st.promptAt = ts; st.nHuman++; if (!st.firstPrompt) st.firstPrompt = text;
+      st.prompt = text; st.promptAt = ts; if (!isRelayText(text)) st.nHuman++; if (!st.firstPrompt) st.firstPrompt = text;
     }
   } else if (d.source === 'MODEL') {
     const calls = Array.isArray(d.tool_calls) ? d.tool_calls.filter((x) => x && typeof x === 'object') : [];
@@ -1587,10 +1890,25 @@ function readAgyTurns(file, want) {
 }
 function agySessions(seen) {
   const out = []; let dirty = false;
+  const claudePanes = new Set(panePid.values()), cands = [];
+  for (const p of panes) {   // 有 tap.json、而且比这个窗格新：它就是 agy 窗口（tap 命令只挂在总控台开的 agy 上），领回上墙
+    if (!orphanPane(p, claudePanes)) continue;
+    const tap = readAgyTap(p.name);
+    if (!tap || typeof tap.at !== 'number' || tap.at < (p.created || 0) - 5000) continue;
+    const cid = typeof tap.cid === 'string' && SID_RE.test(tap.cid) ? tap.cid : null;
+    if (archivedClaim(p.name, cid)) continue;
+    cands.push({ kind: 'agy', p, sid: cid, act: Math.max(tap.at, p.act || 0), tap });
+  }
+  claimNewest(cands, ({ p, sid: cid, tap }) => {   // 同一个会话号的几个孤儿窗格只领回最新有动静的那个
+    agys[p.name] = { cwd: typeof tap.cwd === 'string' && tap.cwd ? tap.cwd : p.cwd, at: p.created || Date.now(), prompt: '', cid, file: null, model: typeof tap.model === 'string' ? tap.model : null, restored: 'tap', ...(agyCmdAuto(p.cmd) ? { auto: true } : {}) };
+    ensureAgySettings(p.name); dirty = true;
+    console.log(`agy-restore ${new Date().toISOString()} ${p.name} ${String(cid || '-').slice(0, 8)} tap`);
+  });
   for (const [name, a] of Object.entries(agys)) try {   // 一条坏了（记录读不了、tap 写坏）不中断整次 scanSessions
     const pane = panes.find((x) => x.name === name);
-    if (!pane) { if (panesAt > a.at + (a.opening ? 60000 : 6000)) { delete agys[name]; if (a.cid) agyTracks.delete(a.cid); dropAgyFiles(name); dirty = true; } continue; }   // opening：newAgy / unarchiveAgy 先写的占位，窗口还在开（60 秒内不当成窗口没了）
+    if (!pane || offHas(pane)) continue;   // 这一拍不上墙；登记删不删由 pruneWins 定（opening 的宽限也在那里）
     const tap = readAgyTap(name), sv = agyStatus(tap);
+    if (a.restored && archivedClaim(name, (tap && typeof tap.cid === 'string' && SID_RE.test(tap.cid) ? tap.cid : null) || a.cid)) continue;   // 领回时还不知道会话号、后来才报出来的：是归档里的就不上墙
     if (tap && tap.cid && tap.cid !== a.cid && SID_RE.test(tap.cid)) { if (a.cid) agyTracks.delete(a.cid); a.cid = tap.cid; a.file = null; dirty = true; }   // 第一次说话以后才有会话号；在 agy 里换了一段对话也跟着换
     if (!a.cid || !sv) continue;
     if (!a.file || !fs.existsSync(a.file)) { const f = transcriptCandidates(HOME, a.cid, tap.transcript).find((x) => fs.existsSync(x)); if (f && f !== a.file) { a.file = f; dirty = true; } }
@@ -1600,6 +1918,7 @@ function agySessions(seen) {
     try { tr.refresh(); } catch {}
     tr.tapAt = tap.at || 0;
     const st = tr.st; seen.add(a.cid);
+    if (!a.prompt && st.firstPrompt) { a.prompt = st.firstPrompt; dirty = true; }   // 空会话、领回的窗格：记录里他的第一句当标题，记进 agys.json
     if (!sv.busy && st.lastText) { st.result = st.lastText; st.resultAt = st.lastTextAt; st.done = true; st.note = null; st.tool = null; }   // tap 报回 idle：这一轮最后那段话就是交付
     const sent = a.sent && a.sent.at > (Date.parse(st.promptAt || '') || 0) ? a.sent : null;   // 记录没写出来（或比发的那句旧）：卡片上先写总控台替他发的那句
     const first = a.prompt || st.firstPrompt || 'Antigravity 会话';
@@ -1711,6 +2030,24 @@ function alertOf(s) {
 }
 
 let scanAt = 0, scanDt = 0;
+// 两次扫描至少隔 SCAN_GAP_MS：1.2 秒那一拍、记录一写就提前扫（scanSoon）、发话前那次、归档 / 接回之后那次，都从 scanSessions() 进来。
+// 离上一次开始不到 SCAN_GAP_MS 的排到够了那一刻，排着的时候再来的都并进这一次；要用扫完的结果的 await 它（发话前、转发前、保温前那几次）。
+// 几十个窗口一起在写时最多每秒 4 拍。时钟往回拨时最多等 SCAN_GAP_MS，不会停扫
+const SCAN_GAP_MS = 250;
+let scanT = null, scanQ = [];
+function scanSessions(min = 0) {
+  return new Promise((resolve) => {
+    scanQ.push(resolve);
+    if (scanT) return;
+    const due = Math.max(min, Math.min(SCAN_GAP_MS, SCAN_GAP_MS - (Date.now() - scanAt)));
+    if (due > 0) scanT = setTimeout(scanRun, due); else scanRun();
+  });
+}
+function scanRun() {
+  scanT = null; const q = scanQ; scanQ = [];
+  try { scanNow(); } catch (e) { console.error('scan', e); }
+  for (const r of q) r();
+}
 const lastLive = new Map();    // 上一轮还活着的会话：sid → {title, cwd, provider, file, prompt, resultAt, mid, role, lastAt, tmux, sock}；mid = 当时一轮做到一半；role = 那时架构视图里的职级
 const goneSince = new Map();   // 不见了的：sid → 第一次发现不见的时间
 const leaving = new Map();     // 总控台自己停掉的（归档、删除）：sid → 时间。这些不算「意外退出」
@@ -1728,6 +2065,7 @@ function watchGone(out, seen) {
   for (const [sid, p] of lastLive) {
     if (seen.has(sid)) { goneSince.delete(sid); dropGone(sid); continue; }                // 又出现了（恢复会话时进程号会换，中间有个空档）
     if (archive.items[sid] || leaving.has(sid)) { lastLive.delete(sid); goneSince.delete(sid); dropGone(sid); continue; }   // 总控台自己停的（归档、删除）
+    if (paneHolds(p, sid)) { goneSince.delete(sid); dropGone(sid); continue; }   // 卡片读不出来、窗格还在：不算退出
     if (!goneSince.has(sid)) { goneSince.set(sid, now); goneLog.push({ sid, at: now, p }); }
   }
   clusterGone(now);
@@ -1737,9 +2075,10 @@ function watchGone(out, seen) {
     if (now - since < 6000) continue;                                  // 等 6 秒：恢复会话时进程号会换，中间有个空档
     const cid = goneCrash.get(sid);
     if (!p.mid && !cid) { if (now - since > CRASH_WIN + 2000) { lastLive.delete(sid); goneSince.delete(sid); } continue; }   // 闲着的：等过了「一起退出」的窗口还是单个，就不记
-    const account = readTap(sid)?.account;
-    archive.items[sid] = { sid, provider: p.provider, ...(typeof account === 'string' && account.trim() ? { account } : {}), title: p.title, cwd: p.cwd, file: p.file, prompt: p.prompt, resultAt: p.resultAt, ...(isGemini(p.model) ? { gemini: p.model } : {}), ...(p.droid ? { droid: p.droid } : {}), ...nameOf(p),
-      archivedAt: now, state: 'archived', lost: true, lostAt: since, project: p.project, role: p.role || null, lastAt: p.lastAt || 0, ...(cid ? { crash: cid, idle: !p.mid } : {}) };
+    archive.items[sid] = { sid, provider: p.provider, ...lostDetails(sid, p),
+      archivedAt: now, state: 'archived', lost: true, lostAt: since, role: p.role || null, lastAt: p.lastAt || 0, ...(cid ? { crash: cid, idle: !p.mid } : {}),
+      ...(p.pid > 1 && Number.isFinite(p.startedAt) && !alive(p.pid) ? { deadPid: p.pid, deadStart: p.startedAt } : {}),   // 这一刻进程真没了（ESRCH）、登记里有 startedAt 才记：留下的旧登记以后号被别的进程占了，scanNow 认得出是它（EPERM / 还活着 / 没 startedAt = 说不准，不记，照旧）
+      ...(p.tmux ? { was: { tmux: p.tmux, sock: p.sock || null, pid: p.panePid || null } } : {}) };   // 接回前拿它去问旧窗格真死了没有（keepOld）
     dirty = true; lastLive.delete(sid); goneSince.delete(sid);
     if (cid) {                                                         // 记成 lost 以后就不再挂在 goneCrash 上：它被接回、又上墙时不该把自己从这一起里拿掉（不然横幅的总数越接越小）
       goneCrash.delete(sid); for (let i = goneLog.length - 1; i >= 0; i--) if (goneLog[i].sid === sid) goneLog.splice(i, 1);
@@ -1749,11 +2088,22 @@ function watchGone(out, seen) {
   }
   for (const s of out) {
     const tr = tracks.get(s.sid) || codexTracks.get(s.sid) || droidTracks.get(s.sid) || agyTracks.get(s.sid);
-    lastLive.set(s.sid, { title: s.title, cwd: s.cwd, provider: s.provider || 'claude', model: isGemini(s.model) && s.provider !== 'droid' && s.provider !== 'antigravity' ? s.model : null, ...(s.provider === 'droid' ? droidKeep(s.tmux) : {}), file: (tr && tr.file) || s.file || null, prompt: s.prompt, resultAt: s.resultAt, project: s.project, regName: s.regName, userNamed: s.userNamed,
-      mid: s.status === 'busy' || s.status === 'waiting', role: roleOf.get(s.sid) || null, lastAt: Math.max(Date.parse(s.lastAt || '') || 0, s.statusAt || 0), tmux: s.tmux || null, sock: s.tmux ? sockFor(s.tmux) : null });
+    lastLive.set(s.sid, { ...(s.provider === 'claude' ? { pid: s.pid, startedAt: s.startedAt } : {}), title: s.title, cwd: s.cwd, provider: s.provider || 'claude', model: isGemini(s.model) && s.provider !== 'droid' && s.provider !== 'antigravity' ? s.model : null, ...(s.provider === 'droid' ? droidKeep(s.tmux) : {}), file: (tr && tr.file) || s.file || null, prompt: s.prompt, resultAt: s.resultAt, project: s.project, regName: s.regName, userNamed: s.userNamed, aiTitle: s.aiTitle || null, firstPrompt: firstPromptOf(s.sid),
+      mid: s.status === 'busy' || s.status === 'waiting', role: roleOf.get(s.sid) || null, lastAt: Math.max(Date.parse(s.lastAt || '') || 0, s.statusAt || 0), tmux: s.tmux || null, sock: s.tmux ? sockFor(s.tmux) : null, panePid: s.tmux ? (panes.find((q) => q.name === s.tmux) || {}).pid || null : null });
   }
   for (const [sid, t] of leaving) if (now - t > 120000) leaving.delete(sid);
   if (dirty) saveArchive();
+}
+// Droid / Antigravity 的卡片这一拍没出来（tap 读不到、记录一时找不到、登记丢了），窗格却还在 tmux 里、窗格进程也在：不算进程退出，不记进归档、不排进「全部接回」。
+// 只有窗格不在列表里了（那台枚举成功没它 / 套接字文件不在 / pid 死了时 refreshPanes 就不留它）、确定下墙（offHas）或窗格进程 ESRCH 才算。
+// 窗格里已经换成别的会话（登记的会话号不是它）的，照旧按退出算。Claude 不走这里：它的「在不在」本来就看会话登记里那个进程活没活
+function paneHolds(p, sid) {
+  if (!p.tmux || (p.provider !== 'droid' && p.provider !== 'antigravity')) return false;
+  const q = panes.find((x) => x.name === p.tmux);
+  if (!q || offHas(q) || pidGone(q.pid)) return false;
+  const reg = p.provider === 'droid' ? (Object.hasOwn(droids, p.tmux) ? droids[p.tmux] : null) : (Object.hasOwn(agys, p.tmux) ? agys[p.tmux] : null);
+  const cur = reg ? (p.provider === 'droid' ? reg.sid : reg.cid) : null;
+  return !cur || cur === sid;
 }
 function dropGone(sid) {
   for (let i = goneLog.length - 1; i >= 0; i--) if (goneLog[i].sid === sid) goneLog.splice(i, 1);
@@ -1763,6 +2113,10 @@ function dropGone(sid) {
 }
 function clusterGone(now) {
   for (let i = goneLog.length - 1; i >= 0; i--) if (now - goneLog[i].at > 60000) goneLog.splice(i, 1);
+  if (archiveBlocked) {
+    if (goneLog.length >= CRASH_N) { console.error('crash skip', archiveBlocked); goneLog.length = 0; }
+    return;
+  }
   const open = crashOpen && archive.crashes && archive.crashes[crashOpen];
   if (open) {
     for (const g of [...goneLog]) if (!goneCrash.has(g.sid) && g.at >= open.at && g.at - open.last <= CRASH_WIN) joinCrash(open, g);
@@ -1808,16 +2162,99 @@ function newCrash(win) {
 // 当场快照：<数据目录>/crash/<时间>/。判定一起退出的那一轮就写（log show 限时 30 秒、最多 2 MB），只留最近 10 份
 const LOGSHOW = SANDBOX ? process.env.CCBOARD_LOGSHOW || null : '/usr/bin/log';   // 试验场里不跑真的 log show（测试给一个假命令）
 function snapDir(at) {
-  const d = new Date(at), base = d.getFullYear() + p2(d.getMonth() + 1) + p2(d.getDate()) + '-' + p2(d.getHours()) + p2(d.getMinutes()) + p2(d.getSeconds());
+  const base = fileStamp(at);
   let dir = path.join(CRASH_DIR, base), k = 1;
   while (fs.existsSync(dir)) dir = path.join(CRASH_DIR, base + '-' + ++k);
   try { fs.mkdirSync(dir, { recursive: true }); } catch {}
   try { const old = fs.readdirSync(CRASH_DIR).filter((f) => /^\d{8}-\d{6}(-\d+)?$/.test(f)).sort(); for (const f of old.slice(0, Math.max(0, old.length - 10))) fs.rmSync(path.join(CRASH_DIR, f), { recursive: true, force: true }); } catch {}
   return dir;
 }
-function tailLines(file, n) {
-  try { const fd = fs.openSync(file, 'r'); try { const size = fs.fstatSync(fd).size, len = Math.min(size, 256 << 10), buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, size - len); return buf.toString('utf8').split('\n').filter((l, i, a) => l || i < a.length - 1).slice(-n).join('\n') + '\n'; } finally { fs.closeSync(fd); } } catch { return null; }
+function tailLines(file, n, distinguishMissing = false) {
+  try { const fd = fs.openSync(file, 'r'); try { const size = fs.fstatSync(fd).size, len = Math.min(size, 256 << 10), buf = Buffer.alloc(len); fs.readSync(fd, buf, 0, len, size - len); return buf.toString('utf8').split('\n').filter((l, i, a) => l || i < a.length - 1).slice(-n).join('\n') + '\n'; } finally { fs.closeSync(fd); } } catch (e) { return distinguishMissing && e.code === 'ENOENT' ? '' : null; }
 }
+
+const LIVE_FILE = path.join(DATA, 'live.json'), bootIgnore = new Map();
+let bootNow = null, bootAt = null, rebootNote = null, liveReady = false, lastLiveKey = null, liveAt = 0;
+let unsavedBatch = null, autoBatch = null;   // 本次服务启动最多自动排一次。熔断后等下次启动。
+function writeLive() {
+  if (!liveReady || READONLY || !sessionsScanned || !bootNow) return;
+  const items = snapshotItems(lastLive, { archived: archive.items, leaving });
+  const key = JSON.stringify(Object.keys(items).sort()), now = Date.now();
+  if (key === lastLiveKey && now >= liveAt && now - liveAt < 60000) return;
+  try {
+    saveSynced(LIVE_FILE, { v: 1, boot: bootNow, at: now, items });
+    lastLiveKey = key; liveAt = now;
+  } catch (e) { console.error('live save', e.code || e.message); }
+}
+function lostDetails(sid, p) {
+  const account = readTap(sid)?.account;
+  return { ...(typeof account === 'string' && account.trim() ? { account } : {}),
+    title: p.title, cwd: p.cwd, file: p.file, prompt: p.prompt, ...titleKeep(p.aiTitle, p.firstPrompt),
+    resultAt: p.resultAt, project: p.project, ...(isGemini(p.model) ? { gemini: p.model } : {}),
+    ...(p.droid ? { droid: p.droid } : {}), ...nameOf(p) };
+}
+function recordReboot(plan, snap, now) {
+  const { id, add, why } = plan, sids = Object.keys(add);
+  for (const sid of sids) archive.items[sid] = { ...add[sid], ...lostDetails(sid, snap.items[sid]) };
+  if (archive.rebootPause) clearPause(archive.rebootPause.id);
+  archive.crashes[id] = { id, reboot: true, boot: bootNow, at: now, last: now, snapAt: snap.at,
+    sids, failed: [], done: 0, state: why ? 'stopped' : 'new', why, load: null, next: null,
+    autoAtRecord: plan.autoAtRecord, auto: { trips: 0 }, quiet: true };
+  archive.rebootPause = { id, sids: [...sids] };
+  relayQ.hold(new Set(sids), id, now);
+  saveArchive();
+}
+function rebootAtStart() {
+  bootAt = readBootAt();
+  bootNow = readBootId();
+  const raw = readDataFile(LIVE_FILE), live = raw.code ? raw : parseLive(raw.text);
+  const exits = tailLines(TMUX_EXIT_LOG, 2000, true);
+  const stand = standingNow(), now = Date.now(), on = resumeConf();
+  const plan = rebootPlan({ archive: archiveRead, live, bootNow, now, on, archived: archive.items,
+    crashes: archive.crashes, leaving, ended: exits == null ? null : endedNames(exits),
+    chief: chiefNow().sid, standing: stand.ok ? sid => standingRole(sid, stand) : null });
+  const snap = live.data, count = snap ? Object.keys(snap.items).length : 0;
+  // 整批都已归档时也要忽略旧登记，否则第一次扫描会把原归档删掉。
+  if (plan.record || plan.skip.archived.length || plan.skip.leaving.length) {
+    for (const [sid, p] of Object.entries(snap.items)) if (p.pid) bootIgnore.set(sid, p.pid);
+  }
+  let why = archiveBlocked ? 'save' : plan.why;
+  try {
+    if (plan.record) recordReboot(plan, snap, now);
+    else if (why) {
+      if (why !== 'boot' || count) rebootNote = { why, at: now, ...(archiveBlocked ? { blocked: true } : {}), ...(archiveBad?.copy ? { file: archiveBad.copy } : {}) };
+      if (plan.aside) fs.renameSync(LIVE_FILE, LIVE_FILE + '.held-' + now);
+    }
+    if (!archiveBlocked) liveReady = true;
+    if (live.ok && !why && archive.crashes[plan.id]?.boot === bootNow) autoBatch = plan.id;
+  } catch (e) {
+    if (plan.record) {
+      why = 'save'; rebootNote = { why, at: now };
+      unsavedBatch = plan.id;
+    }
+    console.error('reboot-save', e.code || e.message);
+  }
+  const batch = autoBatch && archive.crashes[autoBatch];
+  const auto = why || (plan.auto || (batch && autoNext(batch, { bootNow, now, on })) ? 'on' : batch?.why || 'off');
+  console.log(`reboot ${new Date(now).toISOString()} ${plan.id || '-'} boot=${bootNow?.slice(0, 8) || '-'} snap=${raw.code === 'ENOENT' ? 'none' : count} rec=${Object.keys(plan.add).length} skip=${plan.skip.archived.length}/${plan.skip.leaving.length} ended=${plan.ended.length} agy=${plan.agy.length} auto=${auto}${exits === '' ? ' exitlog=none' : ''}${stand.ok ? '' : ' standing=unknown'}`);
+}
+function rebootQuiet(sid) {
+  return archive.rebootPause?.sids.includes(sid) === true;
+}
+function clearPause(id) {
+  if (archive.rebootPause?.id === id) delete archive.rebootPause;
+  const c = archive.crashes[id];
+  if (c?.reboot) c.quiet = false;
+}
+function resumeAfterSend(sid) {
+  if (!rebootQuiet(sid)) return;
+  const pause = archive.rebootPause;
+  pause.sids = pause.sids.filter(s => s !== sid);
+  if (!pause.sids.length) clearPause(pause.id);
+  // 发话已经成功。不能因归档写失败让界面重发同一句。
+  try { saveArchive(); } catch (e) { console.error('reboot-unmute', e.code || e.message); }
+}
+
 async function snapCrash(c, win) {
   const put = (f, t) => { try { fs.writeFileSync(path.join(c.dir, f), t); } catch {} };
   put('crash.json', JSON.stringify({ id: c.id, at: new Date(c.at).toISOString(), sessions: win.map((g) => ({ sid: g.sid, title: g.p.title, mid: g.p.mid, role: g.p.role, lastAt: g.p.lastAt ? new Date(g.p.lastAt).toISOString() : null, goneAt: new Date(g.at).toISOString(), tmux: g.p.tmux, sock: g.p.sock })) }, null, 1));
@@ -1847,60 +2284,174 @@ function loadNow() {
   if (SANDBOX && process.env.CCBOARD_LOADAVG_FILE) { try { const v = Number(fs.readFileSync(process.env.CCBOARD_LOADAVG_FILE, 'utf8').trim()); if (Number.isFinite(v)) return v; } catch {} }
   return os.loadavg()[0];
 }
-const ROLE_RANK = { chief: 0, lead: 1, head: 1 };                // 分支负责人和负责人一起先接
 function restoreOrder(c, human = c.human === true) {   // human：按他本人点的算（横幅看「他点一下还能接回几个」时传 true）
   const tried = c.tried || [];                      // 每个只接一次：接过又倒下的记进 failed，不再排进来（不然一个起来就退的窗口会让队列每 20 秒重接它一次）
-  return c.sids.filter((sid) => { const it = archive.items[sid]; return it && it.state === 'archived' && it.lost && it.crash === c.id && !c.failed.includes(sid) && !tried.includes(sid) && (human || it.provider !== 'antigravity'); })   // 不是他本人点的：Antigravity 不排进来（不试、不记失败，他本人再点照样接）   // 点过「知道了」的、后来另外归档的不接
-    .sort((a, b) => { const x = archive.items[a], y = archive.items[b]; return ((ROLE_RANK[x.role] ?? 2) - (ROLE_RANK[y.role] ?? 2)) || ((y.lastAt || 0) - (x.lastAt || 0)); });
+  return c.sids.filter((sid) => { const it = archive.items[sid]; return it && it.state === 'archived' && it.lost && it.crash === c.id && !c.failed.includes(sid) && !tried.includes(sid) && (human || (it.provider !== 'antigravity' && !it.ended)); })   // 不是他本人点的：Antigravity 和有退出记录的不排进来（不试、不记失败，他本人再点照样接）   // 点过「知道了」的、后来另外归档的不接
+    .sort((a, b) => { const x = archive.items[a], y = archive.items[b]; return (resumeRank(x) - resumeRank(y)) || ((y.lastAt || 0) - (x.lastAt || 0)); });
 }
 let restoreBusy = null;        // 正在排队接回的那一起（一次只排一起）
+function autoResumeTick(id = autoBatch) {
+  if (!autoBatch || id !== autoBatch || !sessionsScanned || !panesAt || restoreBusy || !liveReady || READONLY) return false;
+  const c = archive.crashes[autoBatch];
+  if (!autoNext(c, { bootNow, now: Date.now(), on: resumeConf() }) || crashView()?.id !== c.id) return false;
+  startRestore(c, false);
+  return true;
+}
+function startRestore(c, human) {
+  if (autoBatch === c.id) autoBatch = null;
+  c.stop = false; c.state = 'running'; c.why = null; c.human = human === true;
+  c.mem = null;
+  try { saveArchive(); }
+  catch (e) { c.state = 'stopped'; c.why = 'error'; throw e; }
+  restoreBusy = c.id;
+  restoreLoop(c).catch((e) => { console.error('restore', e); c.state = 'stopped'; c.why = 'error'; }).finally(() => { restoreBusy = null; try { saveArchive(); } catch (e) { console.error('restore', e); } });
+}
 function crashAction(id, action, human = false) {
+  if (id === 'reboot' && action === 'dismiss') { rebootNote = null; return { ok: true }; }
+  if (action === 'dismissExpired') {
+    if (human !== true || !id) return { ok: false };
+    relayQ.dismissExpired(id);
+    return { ok: true };
+  }
+  // 只有放出本批静默时才要写归档。先判定，避免只放出一半。
+  if (archiveBlocked && (action !== 'release' || archive.rebootPause?.id === id)) return { ok: false, error: archiveBlocked };
   const c = archive.crashes && Object.prototype.hasOwnProperty.call(archive.crashes, id) ? archive.crashes[id] : null;
-  if (!c) return { ok: false, error: '没有这一起' };
+  if (action === 'release') {
+    if (human !== true || (!c?.reboot && archive.rebootPause?.id !== id && !relayQ.holdCount(id))) return { ok: false };
+    relayQ.release(id, Date.now(), findSession);
+    if (archive.rebootPause?.id === id) {
+      const pause = archive.rebootPause;
+      clearPause(id);
+      try { saveArchive(); }
+      catch (e) { archive.rebootPause = pause; if (c) c.quiet = true; throw e; }
+    }
+    return { ok: true };
+  }
+  if (!c || c.id === unsavedBatch) return { ok: false, error: '没有这一起' };
   if (action === 'dismiss') { c.state = 'dismissed'; c.stop = true; saveArchive(); return { ok: true }; }
   if (action === 'stop') { c.stop = true; if (restoreBusy !== id && c.state !== 'done') { c.state = 'stopped'; c.why = 'user'; } saveArchive(); return { ok: true }; }
   if (action !== 'restore') return { ok: false, error: '不认识的动作' };
+  if (c.reboot && !human) return { ok: autoResumeTick(id) };
   if (restoreBusy === id) return { ok: true, already: true };
   if (restoreBusy) return { ok: false, error: '另一起还在接回，等它接完或先停下它' };
-  c.stop = false; c.state = 'running'; c.why = null; c.human = human === true; restoreBusy = id; saveArchive();   // 每点一次「全部接回」都按这一下重记
-  restoreLoop(c).catch((e) => { console.error('restore', e); c.state = 'stopped'; c.why = 'error'; }).finally(() => { restoreBusy = null; try { saveArchive(); } catch (e) { console.error('restore', e); } });
+  startRestore(c, human);
   return { ok: true };
 }
 async function pause(c, ms) { const end = Date.now() + ms; while (Date.now() < end && !c.stop) await sleep(Math.min(250, end - Date.now())); }
+// 开窗返回 ok 只代表启动命令成功。扫描要等满 12 秒再认登记。
+async function checkResume(c) {
+  const sid = c.auto.pending, until = (archive.items[sid]?.restoreAt ?? 0) + 22000;
+  while (!c.stop && archive.items[sid]?.state === 'restoring' && Date.now() < until) await pause(c, Math.min(250, until - Date.now()));
+  delete c.auto.pending;
+  if (c.stop) return false;
+  const outcome = c.failed.includes(sid) ? 'fail' : !archive.items[sid] ? 'ok' : 'none';
+  if (outcome === 'none') console.log(`resume none ${sid.slice(0, 8)}`);
+  const streak = c.auto.streak || [];
+  const step = breakerStep({ fails: streak.length }, outcome);
+  if (outcome === 'fail') streak.push(sid);
+  c.auto.streak = step.fails && !step.stop ? streak : [];
+  if (step.stop) {
+    c.state = 'stopped'; c.why = 'breaker'; c.auto.trips++;
+    c.failed = c.failed.filter(s => !streak.includes(s));
+    c.tried = c.tried.filter(s => !streak.includes(s));
+    c.next = c.done + c.failed.length + 1;
+  }
+  saveArchive();
+  return step.stop;
+}
 async function restoreLoop(c) {
+  const auto = c.reboot && !c.human;
+  let held = null;   // 轮到它时别处（他手点的接回）正在接：不记 done 也不记 failed，等那边有结局再算
   for (;;) {
-    if (c.stop) { if (c.state !== 'dismissed') { c.state = 'stopped'; c.why = 'user'; c.next = c.done + c.failed.length + 1; } return; }
+    if (held && !c.stop) {
+      const h = archive.items[held];
+      if (h && h.state === 'restoring' && h.guarding) { await pause(c, 1000); continue; }   // 那边还在问旧窗格
+      if (!h || h.state !== 'archived') { c.done++; console.log(`restore ${new Date().toISOString()} ${c.id} ${held.slice(0, 8)} ok 别处接回了 ${c.done + c.failed.length}/${c.sids.length}`); saveArchive(); }
+      held = null;   // 还是 archived（那边说不准、没开成）：照旧排进来，队列自己再接
+    }
+    if (c.stop) {
+      delete c.auto?.pending;
+      if (c.state !== 'dismissed') { c.state = 'stopped'; c.why = 'user'; c.next = c.done + c.failed.length + 1; }
+      return;
+    }
+    if (auto && c.auto.pending) {
+      if (await checkResume(c)) return;
+      if (c.stop) continue;
+    }
     const todo = restoreOrder(c);
-    if (!todo.length && restoreOrder(c, true).length) { c.state = 'stopped'; c.why = 'human'; c.next = c.done + c.failed.length + 1; c.load = null; console.log(`restore ${new Date().toISOString()} ${c.id} stop human next=${c.next}`); return; }   // 剩下的是 Antigravity、这一下又不是他本人点的：停下等他点，不报「都接回了」
+    if (!todo.length && restoreOrder(c, true).length) { c.state = 'stopped'; c.why = 'human'; c.next = c.done + c.failed.length + 1; c.load = null; console.log(`restore ${new Date().toISOString()} ${c.id} stop human next=${c.next}`); return; }   // 剩下的要他本人点：停下等他点，不报「都接回了」
     if (!todo.length) { c.state = 'done'; c.next = null; c.load = null; console.log(`restore ${new Date().toISOString()} ${c.id} done ${c.done}/${c.sids.length}`); return; }
     c.next = c.done + c.failed.length + 1;
     const gapLeft = (c.restoredAt || 0) + RESTORE_GAP - Date.now();   // 上一个接完到这一个至少隔 RESTORE_GAP（新会话起来要吃一阵 CPU）；记在这一起上，跨「停下 → 接着接回」、跨服务重启也算
     if (gapLeft > 0) { await pause(c, gapLeft); if (c.stop) continue; }
+    const readings = [];   // 每个窗口单独取两次压力读数。
     const t0 = Date.now(); let load = loadNow();
-    while (load >= LOAD_MAX) {
-      if (c.state !== 'waiting') console.log(`restore ${new Date().toISOString()} ${c.id} wait load=${load}`);
-      c.state = 'waiting'; c.load = Math.round(load * 10) / 10; c.waitSince = t0;
-      if (Date.now() - t0 >= LOAD_WAIT) { c.state = 'stopped'; c.why = 'load'; console.log(`restore ${new Date().toISOString()} ${c.id} stop load=${c.load} next=${c.next}`); return; }
+    let memSince = null;
+    while (load >= LOAD_MAX || auto) {
+      if (auto && !resumeConf()) { c.state = 'stopped'; c.why = 'off'; return; }
+      if (auto) {
+        const p = readVmPressure(), now = Date.now();
+        readings.push({ p, at: now });
+        if (readings.length > 2) readings.shift();
+        const gate = pressureGate(readings, now, { span: LOAD_POLL });
+        c.mem = gate.act === 'go' ? null : gate.p;
+        if (gate.act === 'go') {
+          memSince = null;
+          if (load < LOAD_MAX) break;
+        } else {
+          memSince ??= now;
+          if (gate.act === 'stop' || now - memSince >= LOAD_WAIT) {
+            c.state = 'stopped'; c.why = 'memory'; return;
+          }
+        }
+      }
+      if (c.state !== 'waiting') console.log(`restore ${new Date().toISOString()} ${c.id} wait load=${load} mem=${c.mem ?? '-'}`);
+      c.state = 'waiting'; c.load = Math.round(load * 10) / 10; c.waitSince = memSince ?? t0;
+      if (load >= LOAD_MAX && Date.now() - t0 >= LOAD_WAIT) { c.state = 'stopped'; c.why = 'load'; console.log(`restore ${new Date().toISOString()} ${c.id} stop load=${c.load} next=${c.next}`); return; }
       await pause(c, LOAD_POLL);
       if (c.stop) break;
       load = loadNow();
     }
     if (c.stop) continue;
     c.state = 'running'; c.load = Math.round(load * 10) / 10; c.waitSince = null;
-    const sid = todo[0]; (c.tried = c.tried || []).push(sid);
+    const sid = todo[0];
+    if (!restoreOrder(c).includes(sid)) { held = sid; continue; }   // 等间隔、等负载那会儿被别处接走了（手点领回、开了新窗格、正在问旧窗格）：不再去接，看它的结局
+    if (auto) c.auto.pending = sid;
+    (c.tried = c.tried || []).push(sid);
+    saveArchive();
     const r = await unarchive(sid, c.human === true);
     c.restoredAt = Date.now();
-    if (r.ok) c.done++; else c.failed.push(sid);
+    if (auto && (r.guarding || r.unsure)) delete c.auto.pending;
+    if (r.guarding) {   // 上面核过以后才被占住的（兜底）：同上，拿出 tried、隔 1 秒再看
+      c.tried = c.tried.filter((x) => x !== sid); held = sid;
+      console.log(`restore ${new Date().toISOString()} ${c.id} ${sid.slice(0, 8)} held 别处正在看旧窗格`);
+      await pause(c, 1000); continue;
+    }
+    if (r.unsure) {   // 旧窗格说不准死没死（那台 tmux 没应答，多半过载）：不算失败、不开新的，停下、横幅写是哪个旧窗格，他再点「接着接回」时重问
+      c.tried = c.tried.filter((x) => x !== sid); c.state = 'stopped'; c.why = 'unsure'; c.old = r.old || null; c.next = c.done + c.failed.length + 1;
+      console.log(`restore ${new Date().toISOString()} ${c.id} ${sid.slice(0, 8)} stop unsure ${String(r.error || '').replace(/\s+/g, ' ').slice(0, 80)} next=${c.next}`);
+      saveArchive(); return;
+    }
+    // 命令成功后仍要观察。即使轮询超时，迟到的扫描也能单独结算这一个。
+    if (auto && r.ok && archive.items[sid]?.state === 'restoring') {
+      archive.items[sid].observing = true;
+      saveArchive(); continue;
+    }
+    if (r.ok) c.done++; else if (!c.failed.includes(sid)) c.failed.push(sid);
     console.log(`restore ${new Date().toISOString()} ${c.id} ${sid.slice(0, 8)} ${r.ok ? 'ok ' + (r.name || '-') : 'fail ' + String(r.error || '').replace(/\s+/g, ' ').slice(0, 80)} ${c.done + c.failed.length}/${c.sids.length}`);
     saveArchive();
   }
 }
 function crashView() {
-  const idle = (x) => (x.state === 'new' || x.state === 'stopped') && !restoreOrder(x, true).length;   // 一个个都自己接回、删掉了：横幅没事可做
+  const idle = (x) => !x.quiet && (x.state === 'new' || x.state === 'stopped') && !restoreOrder(x, true).length;   // 一个个都自己接回、删掉了：横幅没事可做
   const busy = restoreBusy && archive.crashes && archive.crashes[restoreBusy];                    // 正在接的那一起先给（停得了它）
-  const c = busy || Object.values(archive.crashes || {}).filter((x) => x.state !== 'dismissed' && Date.now() - x.at < 24 * 3600000 && !idle(x)).sort((a, b) => b.at - a.at)[0];
+  const c = busy || Object.values(archive.crashes || {}).filter((x) => x.state !== 'dismissed' && x.id !== unsavedBatch && Date.now() - x.at < 24 * 3600000 && !idle(x)).sort((a, b) => b.at - a.at)[0];
   if (!c) return null;
-  return { id: c.id, at: c.at, n: c.sids.length, done: c.done, fail: c.failed.length, state: c.state, why: c.why || null, load: c.load ?? null, waitSince: c.waitSince || null, next: c.next ?? (c.done + c.failed.length + 1), max: LOAD_MAX };
+  const left = c.reboot ? restoreOrder(c, true).map(sid => archive.items[sid]) : [];
+  const agy = left.filter(it => it.provider === 'antigravity').length, ended = left.filter(it => it.ended).length;
+  return { id: c.id, at: c.at, n: c.sids.length, done: c.done, fail: c.failed.length, state: c.state, why: c.why || null, old: c.why === 'unsure' ? c.old || null : null, load: c.load ?? null, waitSince: c.waitSince || null, next: c.next ?? (c.done + c.failed.length + 1), max: LOAD_MAX,
+    reboot: !!c.reboot, snapAt: c.snapAt, agy, ended, manual: left.filter(it => it.ended || it.provider === 'antigravity').length,
+    held: c.reboot ? relayQ.holdCount(c.id) : 0, quiet: !!c.quiet, mem: c.mem ?? null, trips: c.auto?.trips || 0, human: !!c.human };
 }
 
 // ───────────── 「先放着」带时间 ─────────────
@@ -2073,15 +2624,18 @@ async function flushAlerts() {
     { timeout: 8000, env: { ...process.env, CCB_TITLE: '总控台 · ' + title, CCB_BODY: body } }, () => resolve()));
 }
 
-function scanSessions() {
+function scanNow() {
   const t0 = Date.now(); scanDt = scanAt ? Math.min(5000, t0 - scanAt) : 0; scanAt = t0;
   let files = [], readOk = true;
   try { files = fs.readdirSync(SESS_DIR).filter((f) => /^\d+\.json$/.test(f)); } catch { readOk = false; }
   const out = []; let others = 0; const seen = new Set();
   for (const f of files) {
     let d; try { d = JSON.parse(fs.readFileSync(path.join(SESS_DIR, f), 'utf8')); } catch { continue; }
-    if (!d || !d.sessionId || !d.pid || !alive(d.pid)) continue;
+    if (!d || !d.sessionId || !d.pid || oldRegistration(d, bootAt) || bootIgnore.get(d.sessionId) === d.pid || !alive(d.pid)) continue;
+    const dead = archive.items[d.sessionId];   // 记成进程退出时已经死了的那个进程留下的登记（同号、同 startedAt）：号被别的进程占着（kill 0 回活着 / EPERM）也不算它活着，不上墙、不删 lost。接回的新进程 startedAt 不同，照常
+    if (dead && Number.isFinite(dead.deadStart) && dead.deadPid === d.pid && dead.deadStart === d.startedAt) continue;   // deadStart 不是数字（旧数据、手改过）一律不跳：只比号会把真接回来的当成死的
     if (!(d.kind === 'interactive' && d.entrypoint === 'cli')) { others++; continue; }   // 别的程序起的 agent 不上墙
+    if (probeHidden(d)) { others++; continue; }   // 别的窗口在自己 scratchpad 里起的测试会话（探针）不上墙：不然测试用的选择框会被当成真的去点。住在总控台自己 tmux 里的（/api/new 开在 scratchpad）照常上墙，不然一直「启动中」（12/1 审查 3；第二次审查 1：判法见 probeHidden）
     seen.add(d.sessionId);
     let tr = tracks.get(d.sessionId);
     if (!tr) { tr = new Track(d.sessionId, d.cwd); tracks.set(d.sessionId, tr); }
@@ -2099,6 +2653,7 @@ function scanSessions() {
       resultAt: st.resultAt, done: st.done,
       note: st.note, noteAt: st.noteAt, tool: st.tool, steps: st.steps, turnAt: st.turnAt, lastAt: st.lastAt,
       ask: st.ask ? askView(st.ask) : null, halt: st.halt, model: st.model, effort: st.effort, ctx: st.ctx,
+      ctxMax: st.ctx ? compactAt(claudeSettings(), st.model) : null,   // 到多少 token 自动压缩（卡片上下文百分比的分母，route.mjs 的 compactAt）；不知道是 null
       codeMode: st.codeMode === true,                     // 记录里最后一条 repl-mode（卡片上模型胶囊前面的「Code」）
       eta: st.eta || null,                                // 它自己报的预计 { at, mins }（见 etaIn），这一轮没报是 null
     };
@@ -2118,26 +2673,42 @@ function scanSessions() {
   out.sort((a, b) => (a.order - b.order) || (a.startedAt - b.startedAt));
   let dirty = false;
   for (const [sid, it] of Object.entries(archive.items)) {
-    if ((it.state === 'archived' || it.state === 'restoring') && seen.has(sid)) { delete archive.items[sid]; dirty = true; }   // 又活过来了（恢复成功，或他自己在终端里接上了）
-    else if (it.state === 'restoring' && Date.now() - (it.restoreAt || 0) > 12000 && !panes.some((p) => p.name === it.tmux)) {
-      it.state = 'archived'; dirty = true;
-      const c = it.crash && archive.crashes && archive.crashes[it.crash];                 // 全部接回接过、起来又退了的：算没接成，不再排
-      if (c && (c.tried || []).includes(sid) && !c.failed.includes(sid)) { c.failed.push(sid); c.done = Math.max(0, c.done - 1); }
+    if (it.state === 'archived' && seen.has(sid)) { delete archive.items[sid]; dirty = true; continue; }
+    if (it.state !== 'restoring' || !Number.isFinite(it.restoreAt)) continue;
+    const c = it.crash && archive.crashes[it.crash];
+    const auto = c?.reboot && (it.observing || (c.auto?.pending === sid && restoreBusy === c.id));
+    if (auto && !it.observing) continue;
+    const outcome = resumeOutcome({ seen: seen.has(sid), auto, elapsed: Date.now() - it.restoreAt,
+      pane: panes.some(p => p.name === it.tmux && (!auto || alive(p.pid))) });
+    if (outcome === 'ok') {
+      delete archive.items[sid]; dirty = true;
+      if (auto) c.done++;
     }
+    else if (outcome === 'fail') {
+      it.state = 'archived'; delete it.observing; dirty = true;
+      if (c && (c.tried || []).includes(sid) && !c.failed.includes(sid)) {
+        c.failed.push(sid);
+        if (!auto) c.done = Math.max(0, c.done - 1);
+      }
+    }
+    if (auto && outcome !== 'wait') console.log(`restore ${new Date().toISOString()} ${c.id} ${sid.slice(0, 8)} ${outcome} ${c.done + c.failed.length}/${c.sids.length}`);
   }
   if (dirty) saveArchive();
   allSessions = out; if (readOk) sessionsScanned = true; otherCount = others;
+  if (readOk) try { writeLive(); } catch (e) { console.error('live write', e); }
   sessions = out.filter((x) => !archive.items[x.sid]);
   try { markWrites(out, sessions); } catch (e) { console.error('writes', e); }   // 这一轮改了哪些文件；墙上的会话两两比撞车（出错不拖垮这一轮扫描）
   watchSnooze();
   watchAlerts();
+  tidyReadOk = readOk;                                       // 读不到会话登记的那一拍，watchTidy 不数常设名单里谁不在墙上
   watchTidy();
+  pokeState();
 }
 
 function askView(ask) {
   if (ask.name === 'ExitPlanMode') return { kind: 'plan', questions: [{ q: '它写好了计划，等你批准', options: [] }] };
   const qs = Array.isArray(ask.input.questions) ? ask.input.questions : [];
-  return { kind: 'ask', questions: qs.map((q) => ({ q: q.question || '', options: (q.options || []).map((o) => o.label || '') })) };
+  return { kind: 'ask', questions: qs.map((q) => ({ q: q.question || '', options: (q.options || []).map((o) => o.label || ''), multi: !!q.multiSelect })) };   // multi：多选题数字键只是勾选，手机不给按钮（11/26）
 }
 
 // ───────────── 往会话里发话的两条通道 ─────────────
@@ -2195,16 +2766,24 @@ function winSocks() {
 }
 // 11/18 线上 5 条活窗口的记录被删：单台死套接字报错仍能是活窗格，按上一拍的 pid 保留，不拖住全局 sure。
 // 路径暂时消失交给跨拍裁剪；一小时清死套接字的原规则不变。
-async function refreshPanes() {
+// 每台的枚举走 runBounded：到 LIST_DEADLINE_MS 没回就当这台这一拍不确定（沿用上一拍的窗格），子进程 SIGTERM、还在再 SIGKILL，一台卡住不挡别的台和整个列表。
+// 一次只跑一份（paneChain）：/api/new、接回也会叫它，两份交错时晚回的旧结果会盖掉新的。
+let paneChain = Promise.resolve();
+function refreshPanes() { const p = paneChain.then(refreshPanesOnce, refreshPanesOnce); paneChain = p.catch(() => {}); return p; }
+async function refreshPanesOnce() {
   const socks = [TMUX_SOCKET, ...winSocks()];
   const prev = new Map(); for (const p of panes) { if (!prev.has(p.sock)) prev.set(p.sock, []); prev.get(p.sock).push(p); }
-  const res = await Promise.all(socks.map((sock) => tmuxAt(sock, ['list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}\t#{session_created}\t#{pane_current_path}'], { timeout: 4000 }).then((r) => ({ sock, r }))));
-  const list = [], map = new Map(); let sure = true;
+  const res = await Promise.all(socks.map((sock) => runBounded(TMUX_BIN, ['-u', '-S', sock, 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}\t#{session_created}\t#{window_activity}\t#{pane_start_command}\t#{pane_current_path}'], { env: TMUX_ENV, deadline: LIST_DEADLINE_MS, killAfter: LIST_KILL_MS }).then((r) => ({ sock, r }))));
+  const list = [], map = new Map(), obs = {}; let sure = true;
   for (const { sock, r } of res) {
     if (r.ok) {
-      deadSince.delete(sock);
-      for (const l of r.out.split('\n').filter(Boolean)) { const [name, pid, created, cwd] = l.split('\t'); list.push({ name, pid: Number(pid), created: Number(created) * 1000, cwd: cwd || '', sock }); if (!map.has(name)) map.set(name, sock); }
-    } else if (DEAD_SOCK.test(r.err || '')) {   // 老的 tmux.sock 也一样：文件不在（新装的机器从来没有它）= 那台不存在，不然 sure 永远是 false、钉住和谁开的永远不清
+      deadSince.delete(sock); const rows = [];
+      for (const l of r.out.split('\n').filter(Boolean)) { const [name, pid, created, act, cmd, ...rest] = l.split('\t'); const q = { name, pid: Number(pid), created: Number(created) * 1000, act: Number(act) * 1000 || 0, cmd: cmd || '', cwd: rest.join('\t'), sock }; list.push(q); rows.push(q); if (!map.has(name)) map.set(name, sock); }   // act：窗口最后一次有输出（重复份选最新有动静的那个）
+      obs[sock] = { ok: true, panes: rows };
+      continue;
+    }
+    obs[sock] = sockMissing(sock) ? { gone: true } : { unsure: true };
+    if (DEAD_SOCK.test(r.err || '')) {   // 老的 tmux.sock 也一样：文件不在（新装的机器从来没有它）= 那台不存在，不然 sure 永远是 false、钉住和谁开的永远不清
       if (sock === TMUX_SOCKET || !/no server running/i.test(r.err || '')) continue;   // 1 小时删套接字只对「文件在、没人应答」计时
       if (!deadSince.has(sock)) deadSince.set(sock, Date.now());
       else if (!READONLY && Date.now() - deadSince.get(sock) > 3600000) { try { if (fs.lstatSync(sock).isSocket()) { fs.unlinkSync(sock); console.log(`tmux ${new Date().toISOString()} 删掉 1 小时连不上的套接字 ${path.basename(sock)}`); } } catch {} deadSince.delete(sock); }
@@ -2214,7 +2793,45 @@ async function refreshPanes() {
   for (const k of [...deadSince.keys()]) if (!socks.includes(k)) deadSince.delete(k);
   panes = list; sockOf.clear(); for (const [k, v] of map) sockOf.set(k, v);
   panesAt = Date.now();
-  if (sure) { restoreSpawns(); prunePins(); pruneSpawns(); }
+  if (sure) { restoreSpawns(); restoreProviders(); prunePins(); pruneSpawns(); }
+  try { pruneWins(obs, panesAt); } catch (e) { console.error('prune', e); }
+}
+
+// ── Droid / Antigravity 窗口的登记什么时候删（规则是 agy.mjs 的 paneBeat，这里只接线）──
+// 每拍把每台套接字的观察（枚举成功的列表 / 套接字文件不在 / 不确定）和上次见到的 pid 死活交进去；只看窗口自己那台，别的台成不成与它无关。
+// 确定不在的那一拍就下墙（paneOff：droidSessions / agySessions / pendingLaunches 都跳过）；连续三拍确定不在、跨过 PRUNE_MS、过了登记宽限才删登记，
+// 设置文件、droidAmbig、droidTracks / tap 和设置文件、agyTracks 一起删，记一行 droid-drop / agy-drop。计数只在内存，重启从头数（只会晚删）。
+function sockMissing(f) { try { fs.lstatSync(f); return false; } catch (e) { return !!e && (e.code === 'ENOENT' || e.code === 'ENOTDIR'); } }
+function pruneWins(obs, now) {
+  const listed = new Set(); for (const o of Object.values(obs)) if (o.ok) for (const p of o.panes) listed.add(p.name);
+  const next = new Map();
+  for (const [n, pid] of paneOff) if (!Object.hasOwn(droids, n) && !Object.hasOwn(agys, n) && !listed.has(n) && panes.some((p) => p.name === n && p.pid === pid)) next.set(n, pid);
+  const step = (regs, st, grace) => {
+    const rg = {};
+    for (const [k, a] of Object.entries(regs)) { const home = sockPath(k); if (!Object.hasOwn(obs, home)) obs[home] = sockMissing(home) ? { gone: true } : { unsure: true }; rg[k] = { at: a && a.at, grace: grace(a), home }; }
+    const dead = [...new Set(Object.values(st).map((x) => x && x.pid))].filter(pidGone);
+    const r = paneBeat(st, { regs: rg, socks: obs, dead, now, pruneMs: PRUNE_MS });
+    for (const n of r.off) { const p = panes.find((x) => x.name === n); next.set(n, p ? p.pid : 0); }
+    return r;
+  };
+  const why = (d) => `不在 tmux 里 ${d.n} 拍 / ${Math.floor((now - d.first) / 1000)} 秒`;
+  if (CONFIG.droid) {
+    const r = step(droids, droidBeat, () => 6000); droidBeat = r.state;
+    for (const d of r.drop) {
+      const a = droids[d.name]; delete droids[d.name]; droidAmbig.delete(d.name); dropDroidSettings(a && a.settings); if (a && a.sid) droidTracks.delete(a.sid);
+      console.log(`droid-drop ${new Date(now).toISOString()} ${d.name} ${why(d)}`);
+    }
+    if (r.drop.length) saveDroids();
+  }
+  if (CONFIG.antigravity) {
+    const r = step(agys, agyBeat, (a) => (a && a.opening ? 60000 : 6000)); agyBeat = r.state;   // opening：newAgy / unarchiveAgy 先写的占位，窗口还在开
+    for (const d of r.drop) {
+      const a = agys[d.name]; delete agys[d.name]; if (a && a.cid) agyTracks.delete(a.cid); dropAgyFiles(d.name);
+      console.log(`agy-drop ${new Date(now).toISOString()} ${d.name} ${why(d)}`);
+    }
+    if (r.drop.length) saveAgys();
+  }
+  paneOff = next;
 }
 
 const ppidCache = new Map();
@@ -2224,14 +2841,23 @@ async function ppidOf(pid) {
   const v = r.ok ? Number(r.out.trim()) : 0;
   ppidCache.set(pid, v); return v;
 }
-const panePid = new Map();   // 会话 pid → tmux 会话名
+let panePid = new Map();     // 会话 pid → tmux 会话名
+const probePids = new Set();   // scanSessions 当探针先藏起来的 pid。它们进不了 allSessions，这里也得拿去对窗格表，不然总控台自己开在 scratchpad 的窗口永远藏着（12/1 第二次审查 1）
 async function resolvePanes() {
-  panePid.clear();
-  for (const s of allSessions) {
-    let hit = panes.find((p) => p.pid === s.pid);
-    if (!hit && panes.length) { const pp = await ppidOf(s.pid); hit = panes.find((p) => p.pid === pp); }
-    if (hit) panePid.set(s.pid, hit.name);
+  for (const pid of [...probePids]) if (!alive(pid)) probePids.delete(pid);
+  const next = new Map();   // 算完再整张换
+  for (const pid of [...allSessions.map((s) => s.pid), ...probePids]) {
+    let hit = panes.find((p) => p.pid === pid);
+    if (!hit && panes.length) { const pp = await ppidOf(pid); hit = panes.find((p) => p.pid === pp); }
+    if (hit) next.set(pid, hit.name);
   }
+  panePid = next;   // 中间有 await：先清再填的话，这期间的扫描会把住在窗格里的探针目录窗口藏掉一拍
+}
+// 工作目录在别人的 scratchpad 里、又不住在总控台的 tmux 窗格里 → 别的窗口起的测试会话，不上墙
+function probeHidden(d) {
+  if (!probeCwd(d.cwd)) return false;
+  probePids.add(d.pid);   // 住在窗格里、已上墙的也留着（进程死了 resolvePanes 才清）：每轮都拿它去对窗格表，不靠它这一拍在不在 allSessions
+  return !panePid.has(d.pid);
 }
 
 // 标题对得上、而且一对一，才认这个标签是这个会话的
@@ -2242,7 +2868,7 @@ function attachChannels(list) {
   for (const s of list) {
     s.channel = null; s.term = null; s.order = 1e6;
     const tm = panePid.get(s.pid);
-    if (tm) { s.channel = 'tmux'; s.tmux = tm; s.order = 5e5; const ws = waitScreens.get(tm); s.screen = ws ? ws.screen : null; s.dialog = ws ? ws.dialog : null; continue; }
+    if (tm) { s.channel = 'tmux'; s.tmux = tm; s.order = 5e5; const ws = waitScreens.get(tm); s.screen = ws ? ws.screen : null; s.dialog = ws ? ws.dialog : null; screenAsk(s); noteAsk(s); continue; }
     const cands = [...new Set([s.custom, s.userNamed ? s.regName : null, s.aiTitle].filter(Boolean))];
     for (const c of cands) {
       const arr = byTitle.get(c);
@@ -2330,7 +2956,7 @@ async function openAttach(name) {
     const f = await osa(FOCUS_TTY, ttys, 8000);
     if (f.ok && f.out.trim() === 'ok') return { ok: true, reused: true };
   }
-  const r = await osa(OPEN_TMUX, [`${TMUX_BIN} -S '${sock}' attach -t ${name}`]);
+  const r = await osa(OPEN_TMUX, [`${TMUX_BIN} -u -S '${sock}' attach -t ${name}`]);
   return r.ok ? { ok: true } : { ok: false, error: r.err };
 }
 
@@ -2394,7 +3020,7 @@ function rpFile(raw, ev) {
   if (hiddenPath(real, HOME_REAL)) return { why: 'hidden' };
   if (!st.isFile()) return st.isDirectory() ? { why: 'folder', real, id } : { why: 'no-preview' };   // 文件夹带上真身和 dev:ino：单个路径点的是文件夹时走 rpGallery（C1.1）
   const kind = kindOf(path.extname(real).slice(1));
-  return kind ? { real, id, size: Number(st.size), kind, name: path.basename(real), dir: path.dirname(real) } : { why: 'no-preview' };
+  return kind ? { real, id, v: rpVer(st), size: Number(st.size), kind, name: path.basename(real), dir: path.dirname(real) } : { why: 'no-preview' };
 }
 // 文件夹 → 图集（C1.1，11/21 Khalil 本人要的）。文件夹本身要在交付里写到过（rpFile 已经核过：真身在证据里、本身不是链接、主目录以下没有点开头的段）；
 // 只写到文件夹里某个文件不算写到这个文件夹。主目录、它的上层、/tmp 这种顶层不列。只列第一层、真放在里面的图和视频（链接一律不列），
@@ -2432,7 +3058,7 @@ function rpBind(dir, id, list) {
     for (const m of list) {
       if (!m.name || m.name.includes('/')) continue;                   // 只认这一层的一个名字（readdir 给的本来就是）
       let fd; try { fd = fs.openSync(m.name, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch { continue; }
-      try { const s = fs.fstatSync(fd, { bigint: true }); if (s.isFile()) out.push({ ...m, id: s.dev + ':' + s.ino }); } catch {} finally { fs.closeSync(fd); }
+      try { const s = fs.fstatSync(fd, { bigint: true }); if (s.isFile()) out.push({ ...m, id: s.dev + ':' + s.ino, v: rpVer(s) }); } catch {} finally { fs.closeSync(fd); }
     }
     return out;
   } finally {
@@ -2446,17 +3072,20 @@ function rpKey(dev, login, f) {
   while (rpKeys.size > RP_KEEP) { const [old, it] = rpKeys.entries().next().value; rpKeys.delete(old); rpByFile.delete(it.dev.id + '\0' + it.real); }
   return '/rp/' + id + '/' + encodeURIComponent(f.name);
 }
+const rpVer = (st) => crypto.createHash('sha256').update([st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':')).digest('hex').slice(0, 16);   // 一份 stat（bigint）→ 这一份内容的版本：x-file-version、图集每一项的 v、小图的文件名都用它
 // 发之前按那一份真身打开，核打开的就是当时核过的那个文件（dev+ino），发的就是这个打开的 fd：核和发之间不再按路径解析第二次（11/22 修）。
 // O_NOFOLLOW：最后一级被换成链接就打不开；O_NONBLOCK：被换成管道也不会卡住整个服务。对不上回 null
 function rpOpen(real, fid) {
   let fd; try { fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); } catch { return null; }
   let st = null; try { st = fs.fstatSync(fd, { bigint: true }); } catch {}
   if (!st || !st.isFile() || st.dev + ':' + st.ino !== fid) { fs.closeSync(fd); return null; }
-  return { fd, size: Number(st.size) };
+  return { fd, size: Number(st.size), ver: rpVer(st) };
 }
 const rpName = (s) => String(s).replace(/[\x00-\x1f\x7f\s]/g, '_').slice(0, 80);   // 日志里只记文件名，换行伪造不出日志行
 // PDF 按附件发（11/22 Khalil 定：远程不画 PDF，界面给一个下载链接）。文件名两份：ASCII 那份把别的字换成 _，filename* 那份 RFC 5987 编码
 const rpAttach = (name) => 'attachment; filename="' + String(name).replace(/[^\x20-\x7e]|["\\]/g, '_') + '"; filename*=UTF-8\'\'' + encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+// 小图：只读服务不写数据目录，不做，一律给原图。假 sips 只有试验场认
+const small = READONLY ? null : smallPics({ dir: path.join(DATA, 'rp-thumbs'), ver: rpVer, sips: (SANDBOX && process.env.CCBOARD_SIPS) || '/usr/bin/sips', log: (m) => console.log(`rpsmall ${new Date().toISOString()} ${m}`) });
 const RP_CSP = "sandbox allow-scripts allow-popups allow-forms; frame-ancestors 'self'";
 // 远程端口上发钥匙对应的那一个文件。一律套 CSP 沙盒（不给 allow-same-origin）：远程端口和总控台界面同源，不沙盒的话预览页能读走 localStorage 里的设备凭证。
 // PDF 原来不套沙盒（沙盒里浏览器的 PDF 阅读器不显示），11/22 起远程不画 PDF、按附件发，就一起套上
@@ -2470,7 +3099,23 @@ function rpServe(req, res, u, rem) {
   if (name !== it.name || !type) return nope();
   const o = rpOpen(it.real, it.fid); if (!o) return nope();          // 发钥匙以后文件被换成链接、换了一个文件、上层文件夹被换掉：不发
   devSeen.set(it.dev.id, Date.now());
-  serveFile(req, res, { real: it.real, fd: o.fd, type, size: o.size }, { 'content-security-policy': RP_CSP, ...(type === 'application/pdf' ? { 'content-disposition': rpAttach(it.name) } : {}) });
+  const whole = () => serveFile(req, res, { real: it.real, fd: o.fd, type, size: o.size }, { 'content-security-policy': RP_CSP, ...(type === 'application/pdf' ? { 'content-disposition': rpAttach(it.name) } : {}) });
+  if (!small || req.method !== 'GET' || !type.startsWith('image/') || !wantSmall(u)) return whole();
+  // 小图（12/22）：上面每一条都过了才到这里，图从核过的那个 fd 做，见 smallpic.mjs。做的时候要等，等完、写应答头之前同步拿现在这把钥匙再核一次：
+  // 途中撤销了还照样发，前面那几道就白核了。比的是设备对象（撤销后重新配对的同号设备不算）和真身，不比钥匙对象：同一台设备重开图集、自动刷新重列一次，
+  // 钥匙号不变、对象换新（rpKey），那时在途的小图照发，不然格子里全是「预览链接已过期」。换过文件的不影响：手里这个 fd 还是核过的那一份，版本也写它的。
+  // fd 只关一次：发原图时交给 serveFile 关（它自己开的读流读完关），别的三条路在这里关。连接已经断了不能再交给它：res 不会再有 close 事件，读流停在半路，fd 就漏了
+  small.get(o, req.socket).then((pic) => {
+    const shut = () => { try { fs.closeSync(o.fd); } catch {} };
+    if (res.destroyed || req.socket.destroyed) return shut();
+    const now = rpKeys.get(m[1]);
+    if (!now || now.dev !== it.dev || now.real !== it.real || !rpKeyOk(now, devices, rem.login, Date.now())) { shut(); remoteLog('deny rp-key changed-in-flight GET /rp/', 'rp:inflight'); return nope(); }
+    if (pic) { shut(); res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': pic.length, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': RP_CSP, 'x-rp-small': String(SMALL_PX), 'x-file-version': o.ver }); return res.end(pic); }
+    let st; try { st = fs.fstatSync(o.fd, { bigint: true }); } catch { shut(); return nope(); }
+    if (st.dev + ':' + st.ino !== it.fid) return nope();             // 这个号码已经不是核过的那个文件了（按理不会，见 smallpic.mjs 的 copyOut）：不发，也不关，那是别人的
+    o.size = Number(st.size); o.ver = rpVer(st);                     // 等的时候这个文件可能被原地改写过：长度和版本按现在的写，和这时不带 ?w 来要的一样
+    whole();
+  }).catch((e) => { console.error('rpsmall', e); res.destroy(); });
 }
 
 async function waitDelivered(sid, text, since, files = []) {
@@ -2478,8 +3123,8 @@ async function waitDelivered(sid, text, since, files = []) {
   const names = files.map((f) => path.basename(f));
   const hit = (v) => { if (!v) return false; const t = String(v).replace(/\s+/g, ' ');
     return key ? t.includes(key) : (/\[Image #\d+\]/.test(t) || names.some((n) => t.includes(n))); };
-  for (let i = 0; i < 24; i++) {
-    await sleep(400);
+  for (let i = 0; i < 47; i++) {
+    await sleep(i < 30 ? 100 : 400);                                  // 前 3 秒每 0.1 秒看一眼（多数一两秒内就进记录，✓✓ 早点亮），之后照旧 0.4 秒；总共还是约 10 秒
     const ag = agyOfSid(sid), t = ag ? readAgyTap(ag) : null;
     if (t && t.at >= since - 500 && (AGY_BUSY.has(t.state) || t.queued > 0)) return true;   // agy：发完以后 tap 报了在忙（或排上了队）= 送到了（它的记录可能还没写）
     const tr = tracks.get(sid) || codexTracks.get(sid) || droidTracks.get(sid) || agyTracks.get(sid); if (!tr) break;
@@ -2492,33 +3137,51 @@ async function waitDelivered(sid, text, since, files = []) {
   return false;
 }
 
-async function sendTo(sid, text, rawFiles, human = false) {   // human：他本人发的（界面 / 配过对的手机）。只有 /api/send 会给 true；自动续跑、保温都不给
+const paneLock = keyedLock();                     // tmux 会话名 → 往它里面打字的排队
+async function sendTo(sid, text, rawFiles, human = false, via = '', hooks = {}) {   // human：他本人发的（界面 / 配过对的手机）。只有 /api/send 会给 true；自动续跑、保温都不给。via：只有 watchRelay 给 'relay'。hooks.accepted：收下了（会话在、没在等你选）那一刻调一次，/api/send 的 stream 读法据此先回 ✓
   const files = await cleanFiles(rawFiles);
   if (!text && !files.length) return { ok: false, error: '没有内容' };
   const s0 = findSession(sid);
   if (!s0) return { ok: false, error: '这个会话已经不在了' };
-  if (s0.provider === 'antigravity') { const bad = agyReject({}, human); if (bad) return { ok: false, error: bad }; }
+  if (via === 'relay') human = true;              // human 在这里只管 Antigravity「只认他本人」那道门；转发的发件人和对方的状态在 relayAttempt 里核过，不走这道门
+  if (s0.provider === 'antigravity') { const bad = agyReject({}, agyHuman(human)); if (bad) return { ok: false, error: bad }; }
   if (s0.ask || s0.status === 'waiting') return { ok: false, error: '它弹了一个选择框在等你选，直接打字会替你乱选，请点「终端」去回答' };
   const since = Date.now();
+  if (hooks.accepted) try { hooks.accepted(); } catch {}
   if (s0.channel === 'tmux') {
-    scanSessions();
-    const s1 = findSession(sid);
-    if (!s1 || s1.ask || s1.status === 'waiting') return { ok: false, error: '它弹了一个选择框在等你选，请点「终端」去回答' };
-    const scr = await tmuxFor(s0.tmux, ['capture-pane', '-p', '-t', s0.tmux]);     // 屏幕上真有选择框就不发（登记的状态可能慢半拍）
-    if (!scr.ok) return { ok: false, error: '这个会话已经不在了' };
-    if (parseDialog(scr.out)) return { ok: false, error: '它弹了一个选择框在等你选，先在卡片上选完再发' };
-    for (const piece of pieces(s0, text, files)) {
-      const a = await tmuxFor(s0.tmux, ['load-buffer', '-b', 'ccb-in', '-'], { input: piece });   // 缓冲区是每台服务器自己的：放在目标会话那台上
-      if (!a.ok) return { ok: false, error: 'tmux：' + a.err };
-      const b = await tmuxFor(s0.tmux, ['paste-buffer', '-p', '-d', '-b', 'ccb-in', '-t', s0.tmux]);
-      if (!b.ok) return { ok: false, error: 'tmux：' + b.err };
-      await sleep(files.length ? 450 : 0);                      // 图片要等它读进来变成 [Image #n]
-    }
-    await sleep(500);
-    await tmuxFor(s0.tmux, ['send-keys', '-t', s0.tmux, 'Enter']);
-    if (s0.provider === 'antigravity' && agys[s0.tmux]) { agys[s0.tmux].sent = { text: [text, ...files].filter(Boolean).join(' ').slice(0, 4000), at: since }; saveAgys(); }
+    // 往同一个窗口打字的（保温、自动续跑、/api/send、转发）按窗口排队，一个粘贴 + 回车做完才轮到下一个；缓冲区每次一个新名字，互相覆盖不了
+    const bad = await paneLock(s0.tmux, async () => {
+      await scanSessions();
+      const s1 = findSession(sid);
+      if (!s1 || s1.ask || s1.status === 'waiting') return { ok: false, error: '它弹了一个选择框在等你选，请点「终端」去回答' };
+      const scr = await tmuxFor(s0.tmux, ['capture-pane', '-p', '-t', s0.tmux]);     // 屏幕上真有选择框就不发（登记的状态可能慢半拍）
+      if (!scr.ok) return { ok: false, error: '这个会话已经不在了' };
+      if (parseDialog(scr.out, true) || parseAskScreen(scr.out)) return { ok: false, error: '它弹了一个选择框在等你选，先在卡片上选完再发' };
+      if (via === 'relay') {                          // 排队的这一会儿它可能转忙、进了 copy-mode、多了窗格、有人打了字，或者 sid 换了 tmux：拿到锁以后整套再核一次，不过就什么都不粘贴，下一拍再来
+        const s1 = findSession(sid);
+        if (!s1 || s1.tmux !== s0.tmux) return { ok: false, error: 'moved', retry: true };
+        const why = await relayGateNow(sid, s0.tmux);
+        if (why) return { ok: false, error: why, retry: true };
+      }
+      for (const piece of pieces(s0, text, files)) {
+        const buf = 'ccb-in-' + crypto.randomBytes(4).toString('hex');
+        const a = await tmuxFor(s0.tmux, ['load-buffer', '-b', buf, '-'], { input: piece });   // 缓冲区是每台服务器自己的：放在目标会话那台上
+        if (!a.ok) return { ok: false, error: 'tmux：' + a.err };
+        const b = await tmuxFor(s0.tmux, ['paste-buffer', '-p', '-d', '-b', buf, '-t', s0.tmux]);
+        if (!b.ok) { await tmuxFor(s0.tmux, ['delete-buffer', '-b', buf]); return { ok: false, error: 'tmux：' + b.err }; }
+        await sleep(files.length ? 450 : 0);                      // 图片要等它读进来变成 [Image #n]
+      }
+      await sleep(500);
+      const en = await tmuxFor(s0.tmux, ['send-keys', '-t', s0.tmux, 'Enter']);
+      // 只有转发看回车的结果：字已经粘进输入框、没提交，不能报发出去了；输入框里留着字，下一拍锁内重核的「输入框不空」（typed）会拦住，不会再粘一遍。
+      // 别的调用方（/api/send、保温、自动续跑）照旧往下走：界面那一路失败会把草稿放回去，再点一次就把同一段字粘两遍
+      if (!en.ok && via === 'relay') return { ok: false, error: 'tmux：回车没按上 ' + en.err };
+      if (s0.provider === 'antigravity' && agys[s0.tmux]) { agys[s0.tmux].sent = { text: [text, ...files].filter(Boolean).join(' ').slice(0, 4000), at: since }; saveAgys(); }
+      return null;
+    });
+    if (bad) return bad;
   } else {
-    await refreshTerms(); scanSessions();            // 发之前重新对一次，标题变了就不发
+    await refreshTerms(); await scanSessions();      // 发之前重新对一次，标题变了就不发
     const s = findSession(sid);
     if (s && (s.ask || s.status === 'waiting')) return { ok: false, error: '它弹了一个选择框在等你选，请点「终端」去回答' };
     if (!s || s.channel !== 'ghostty' || !s.term) return { ok: false, error: '没对上它在 Ghostty 里的标签（标题重名或还没生成），请去终端里回' };
@@ -2533,7 +3196,7 @@ async function focusSession(sid) {
   const s = findSession(sid);
   if (!s) return { ok: false, error: '这个会话已经不在了' };
   if (s.channel === 'tmux') return openAttach(s.tmux);
-  if (!s.term) return { ok: false, error: '没对上它在 Ghostty 里的标签' };
+  if (!s.term) return { ok: false, error: '没对上它的终端（不在总控台里，Ghostty 标签也没认出来），没法跳过去' };   // 12/1：原来那句他看不懂（点的是别的窗口在自己私有 tmux 里起的测试会话）
   const r = await osa(FOCUS_GHOSTTY, [s.term]);
   return r.ok ? { ok: true } : { ok: false, error: r.err };
 }
@@ -2761,8 +3424,13 @@ function tidyNote(s, st) {
   return { project: s.project ? s.project.name : null, head: dg.head || null, ask: dg.need === 'reply' ? dg.ask || null : null, roots, human: st.nHuman, tools: st.nTools, edits: st.nEdits };
 }
 // 归档时记下它在 ListAgents 里的名字：接回时现在没人用就还给它（名字 + 是不是他自己起的）。Codex 没有这个名字
+// 归档存下 aiTitle 和开窗口第一句：手机归档页标题走墙上同一条链（12/4 khalil-62：只存 title 时 750 条里 200 条落到归档那一刻的最近一句，21 条 ≤6 字）
+const titleKeep = (aiTitle, firstPrompt) => ({ ...(aiTitle ? { aiTitle } : {}), ...(firstPrompt ? { firstPrompt } : {}) });
+// 发给界面的归档行：存的 name / named 按会话的字段名发成 regName / userNamed，手机的 CardName 链认这两个
+const archiveNames = (x) => ({ aiTitle: x.aiTitle || null, firstPrompt: x.firstPrompt || null, regName: x.name || null, userNamed: x.named === true });
 const nameOf = (s) => (s && s.provider !== 'codex' && s.provider !== 'droid' && s.provider !== 'antigravity' && typeof s.regName === 'string' && s.regName.trim() ? { name: s.regName.slice(0, 120), ...(s.userNamed ? { named: true } : {}) } : {});
 function archiveSession(sid, force, auto) {      // auto = 自动收工的理由（字符串）；手点的不带
+  if (archiveBlocked) return { ok: false, error: archiveBlocked };
   const s = allSessions.find((x) => x.sid === sid);
   if (!s) return { ok: false, error: '这个会话已经不在了' };
   if (archive.items[sid]) return { ok: true, grace: GRACE };
@@ -2770,9 +3438,10 @@ function archiveSession(sid, force, auto) {      // auto = 自动收工的理由
   const tr = tracks.get(sid) || codexTracks.get(sid) || droidTracks.get(sid) || agyTracks.get(sid), st = tr ? tr.st : newState(), v = tidyVerdict(s, st);
   const why = auto ? auto + '，' + v.why : v.why;
   const account = readTap(sid)?.account;
-  archive.items[sid] = { sid, provider: s.provider || 'claude', ...(typeof account === 'string' && account.trim() ? { account } : {}), title: s.title, cwd: s.cwd, file: tr ? tr.file : null, prompt: s.prompt, resultAt: s.resultAt, ...(isGemini(s.model) && s.provider !== 'droid' ? { gemini: s.model } : {}), ...(s.provider === 'droid' ? droidKeep(s.tmux) : {}), ...nameOf(s),
+  archive.items[sid] = { sid, provider: s.provider || 'claude', ...(typeof account === 'string' && account.trim() ? { account } : {}), title: s.title, cwd: s.cwd, file: tr ? tr.file : null, prompt: s.prompt, ...titleKeep(s.aiTitle, firstPromptOf(sid)), resultAt: s.resultAt, ...(isGemini(s.model) && s.provider !== 'droid' ? { gemini: s.model } : {}), ...(s.provider === 'droid' ? droidKeep(s.tmux) : {}), ...nameOf(s),
     archivedAt: Date.now(), state: 'archiving', stopAt: Date.now() + GRACE, note: tidyNote(s, st), why, ...(auto ? { auto: true } : {}), ...(v.keep ? {} : { drop: true }) };
   processed.delete(sid);
+  sessions = sessions.filter((x) => x.sid !== sid);   // 墙上当场撤下：scanSessions() 有节流，可能排到 SCAN_GAP_MS 之后才跑
   saveArchive(); scheduleStop(sid); scanSessions();
   return { ok: true, grace: GRACE, keep: v.keep, why };
 }
@@ -2780,7 +3449,7 @@ function archiveSession(sid, force, auto) {      // auto = 自动收工的理由
 // ── 自动收工：这个窗口结束了没？（Khalil 11/13 16:10：「有些 Tab 我打完我就懒得关……自动分析当前窗口结束了没，然后你关掉」）──
 // 「结束了」= 这一轮已经交付、现在歇着、没有人在等它、也没有人再理它。拿不准就不收：多留一个标签的代价是他现状，误关一个还在等他的窗口才是事故。
 // 四条线（谁来收拾 → archiveSession；删还是留 → tidyVerdict，和手点「归档」同一套）：
-//   fast   待审阅，他点过「审完了」，之后安静 TIDY_FAST_MS（他明说看完了）
+//   fast   待审阅，他点过「审完了」，之后安静 TIDY_FAST_MS（他明说看完了）；点完以后窗口关掉重开过的不算，走 review
 //   fyi    无需处理的交付（回给别的窗口的、过程汇报），没人再理它 TIDY_FYI_MS
 //   smart  同上，才安静 TIDY_SMART_MS，但小模型看过说「做完了」（tidyJudge 打开时；见下面 askJudge）
 //   review 待审阅却一直没点「审完了」，TIDY_REVIEW_MS（他显然丢开了；归档笔记里留着那句结论）
@@ -2796,11 +3465,15 @@ function tidyDue(s, now) {
   const t0 = Date.parse(s.resultAt || ''); if (!t0) return null;
   const last = Math.max(t0, Date.parse(s.lastAt || '') || 0, s.statusAt || 0);              // 交付之后它又有过什么动静，从那时算起
   const quiet = now - last, p = processed.get(s.sid);
+  // 他点过「审完了」之后窗口又重开过（换模型、换号、接回）：多半还要用，不走 10 分钟线，等 24 小时的 review 线（12/21 规则表审）。拿进程启动时刻和点的时刻比，不看「离过墙没有」：
+  // 读会话偶尔漏一拍也像离墙，会把没重开的也算进去。不知道哪刻点的（老版本存的）按交付那一刻算；不知道哪刻起的当成重开过（拿不准就晚收）。
+  // 启动时刻只认像样的毫秒数（2017 年以后）：读成秒、负数、"0" 会比点的时刻早，反而被当成没重开（12/21 独立审）
+  const born = typeof s.startedAt === 'number' && s.startedAt > 1.5e12 ? s.startedAt : Infinity, again = !!p && (!!p.back || born > Math.max(t0, p.click || 0));
   let d = null;
-  if (need === 'review' && p && p.at === String(s.resultAt) && now - Math.max(last, p.seenAt) >= TIDY_FAST_MS) d = { line: 'fast', why: '你点过「审完了」' };
+  if (need === 'review' && p && !again && p.at === String(s.resultAt) && now - Math.max(last, p.seenAt) >= TIDY_FAST_MS) d = { line: 'fast', why: '你点过「审完了」' };
   else if (need === 'fyi' && quiet >= TIDY_FYI_MS) d = { line: 'fyi', why: '无需处理的交付，' + tidySpan(quiet) + '没人理它' };
   else if (need === 'fyi' && quiet >= TIDY_SMART_MS && judgeOn()) d = { line: 'smart', why: '无需处理的交付，' + tidySpan(quiet) + '没人理它，看过没有要你定的事' };
-  else if (need === 'review' && quiet >= TIDY_REVIEW_MS) d = { line: 'review', why: '待审阅的交付，' + tidySpan(quiet) + '没点「审完了」' };
+  else if (need === 'review' && quiet >= TIDY_REVIEW_MS) d = { line: 'review', why: '待审阅的交付，' + tidySpan(quiet) + (again && p.at === String(s.resultAt) ? '没人理它（点过「审完了」以后重开过）' : '没点「审完了」') };
   if (!d || !judgeOn()) return d;                                                            // 没开小模型：照旧按时间（岗位和带着下级的在 watchTidy 里挡）
   // 开着小模型时，四条线收之前都先看这次交付的判断（11/17 car5，khalil-f7）。Khalil 11/17 22:4x：「我们以后不能在归档的时候，就把该做的直接自动收工了」。
   // 起因：一个总管窗口走 fast 线被收：他点过那次交付的「审完了」，而它那轮刚答应第二天早上还要替他做一件事、定了一次性定时，进程一停定时也没了；
@@ -2851,13 +3524,101 @@ function saveJudged() {
 // 起因：判官一直走钥匙串当前登录的号，那个号周额度用完以后，自动收工很长一段时间一个都没收。
 // 登记的号这会儿用不了（钥匙串里没有它的 token）：这一次算判不出来、照旧不收，不悄悄退回当前登录的号（同 defaultAccount 的规矩）
 // 服务刚起、号表还没读完（refreshAccounts 没 await）：这一拍先不问，什么都不记，下一拍再来。不然会记成假的「号不可用」、一小时后才重问（审查 #3）
-const smallModelWaits = () => !!(CONFIG.judgeAccount || CONFIG.defaultAccount) && !acctLoaded;
+const smallModelWaits = () => !!(CONFIG.judgeAccount || CONFIG.defaultAccount || judgeAuto()) && !acctLoaded;
+// accountAuto.judge 打开（12/20）：判官和没明说账号的新任务挑同一个号（pickAcctAuto），压过 judgeAccount。起因：默认号到顶时，判官走 judgeAccount 会一直「没额度」，只能手动换号、重置后再换回来。
+// 开关放在 accountAuto 里而不是让 judgeAccount 认 "auto"：没这一版的旧服务读到 judgeAccount: "auto" 会整份 config 不用（autoTrust、codex 全关），读到不认识的 accountAuto 只是不理它。
+// 一个有 token 的号都挑不出来：照 judgeAccount / defaultAccount
+const autoPick = () => pickAcctAuto(CONFIG.accountAuto, LIMITS.claude, acctList.filter((a) => a.ready).map((a) => a.id), Date.now(), LIMITS_SEEN);   // LIMITS_SEEN：有过周读数的号（含过期的），某个号周重置了不算读不到
+const judgeAuto = () => !!(CONFIG.accountAuto && CONFIG.accountAuto.judge);
+const JUDGE_HELD = Symbol('judge-held');
+const judgeId = () => {
+  if (judgeAuto()) {
+    const p = autoPick(); if (p.id) return p.id;
+    // 能兜底的只剩过了硬线的号：新任务是他要开的，照旧开默认号；判官是后台的，不往过了硬线的号上派——默认号、judgeAccount 里挑第一个没过硬线的，都过了就这一次不问（Codex 第二、三轮第 1 条）
+    // 默认号没 token 时别停在它身上：先挑有 token 的，都没有才照旧报「号不可用」（12/21 跨家族审）
+    if (p.allOver) {
+      const out = new Set(p.skipped.filter((x) => x.hard).map((x) => x.id)), left = [CONFIG.defaultAccount, CONFIG.judgeAccount].filter((x) => x && !out.has(x));
+      return left.find((x) => acctList.some((a) => a.id === x && a.ready)) || left[0] || JUDGE_HELD;
+    }
+  }
+  return CONFIG.judgeAccount || CONFIG.defaultAccount;
+};
 function smallModelLaunch(cmd, args) {
-  const id = CONFIG.judgeAccount || CONFIG.defaultAccount;
+  const id = judgeId();
+  if (id === JUDGE_HELD) return { error: '判官先停：Auto 的号都过了硬线' };
   if (!id) return { argv: [cmd, ...args] };
   const a = acctList.find((x) => x.id === id);
   if (!a || !a.ready) return { error: '号不可用：' + String(id).slice(0, 40) + '（钥匙串里没有它的 token）' };
   return { argv: wrapBackground(a, [cmd, ...args]) };
+}
+// ── Auto 选档 · 第一步只记录（12/9 khalil-82；护栏是总管 khalil-4c 定的，见 route.mjs 的 Auto 一节）──
+// 他本人在新任务里开 Claude 窗口（autoWatch，选没选模型都算；4c 12/9 15:1x 定 A）时，窗口照旧按他选的或默认开；开完以后在后台问一次小模型「该是哪一档」，结果只写 <数据目录>/auto-tier.jsonl，不改这次开的模型，也不让开窗等它。
+// 学 Magpie 的意图路由：15 秒硬时限（runTier：到点 SIGTERM、再 0.5 秒 SIGKILL，子进程不理 SIGTERM 也不会拖住，11/21 审查 A6）；没问成一次，30 秒内直接按兜底记、不再问；同一段任务文字 10 分钟内复用上次的答案。
+// 日志不落任务原文：只落 sha256 前 12 位和字数，why 也只写类别；要对回原文凭开窗钟点 + 登记名去群聊记录找。攒够 20 条或满两天交 4c 看过，才做第二步（默认改成 Auto）。
+const TIER_TIMEOUT_MS = Number(process.env.CCBOARD_TIER_TIMEOUT_MS) || 15000;
+const TIER_LOG = path.join(DATA, 'auto-tier.jsonl');
+const tierMem = tierMemo({ coolMs: Number(process.env.CCBOARD_TIER_COOL_MS) || 30000, keepMs: 600000, max: 200 });
+const TIER_MAX_BUSY = 2;             // 同时最多问两个：连开一串新任务时不一下起一串 claude -p
+let tierBusy = 0;
+const tierOn = () => autoTierOn({ on: CONFIG.autoTier, readonly: READONLY, sandbox: SANDBOX, fake: process.env.CCBOARD_TIER_JUDGE });   // config.json 的 autoTier 打开才问（默认关）；试验场里不调真的 claude：没给假命令就整个不问、不记
+const tierClean = (x) => String(x || '').replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);   // 进日志的原因去掉控制字符和方向字符（审查 A7）
+async function askTier(text, key) {
+  const t0 = Date.now(), done = (o) => ({ answered: null, cached: false, cooled: false, why: '', ...o, ms: Date.now() - t0 });
+  const hit = tierMem.cached(key, t0); if (hit) return done({ answered: hit, cached: true });
+  if (tierMem.cooling(t0)) return done({ cooled: true, why: '上次没问成，冷却中' });
+  if (smallModelWaits()) return done({ why: '号表还没读完' });
+  if (tierBusy >= TIER_MAX_BUSY) return done({ why: '已经有 ' + TIER_MAX_BUSY + ' 个在问' });
+  tierBusy++;
+  let why = '', freed = false;
+  const free = () => { if (!freed) { freed = true; tierBusy--; } };   // 只减一次：子进程真退出时减（审查 S3：放手不等于进程没了）；没起成子进程的路径在 finally 里减
+  try {
+    const cmd = process.env.CCBOARD_TIER_JUDGE || await findClaude();
+    const L = smallModelLaunch(cmd, tierArgs());
+    if (L.error) why = L.error;
+    else {
+      const r = await runTier(L.argv, tierInput(text), free);
+      const v = parseTier(r.out);
+      if (v) { tierMem.remember(key, v.tier, Date.now()); return done({ answered: v.tier }); }
+      // why 只写类别和退出码，不写判官的 stderr / result 原话（复审 15:2x：那是唯一能把外部自由文字带进日志的口子，「绝不落原文」不能靠 claude 不回显输入来保证）
+      const f = r.late ? null : failReason(r);
+      why = r.late ? '超过 ' + TIER_TIMEOUT_MS / 1000 + ' 秒没答' : f.kind === 'quota' ? '没额度' : f.kind ? '命令失败' + (r.signal ? '（信号 ' + r.signal + '）' : r.code != null ? '（退出码 ' + r.code + '）' : '') : '解析不了';
+    }
+  } catch (e) { why = '出错'; console.log(`autotier ${new Date().toISOString()} askTier 出错：${tierClean(e && e.message)}`); }
+  finally { if (!tierChild.has(free)) free(); }
+  tierMem.failed(Date.now());
+  return done({ why });
+}
+// 问判官的那一下（审查 S3）：到 TIER_TIMEOUT_MS 发 SIGTERM，再过 0.5 秒还没退就 SIGKILL 并放手（回 late）。不用 run()：它的 timeout 只发一次 SIGTERM，
+// 子进程不理就一直挂着，Promise.race 放了手进程还在，TIER_MAX_BUSY 也就限不住活着的 claude -p。onExit 在子进程真退出时调（tierBusy 在那里减）。
+const tierChild = new Set();
+function runTier(argv, input, onExit) {
+  return new Promise((resolve) => {
+    let settled = false, timedOut = false, t1, t2;
+    const fin = (x) => { if (!settled) { settled = true; clearTimeout(t1); clearTimeout(t2); resolve(x); } };
+    let child;
+    try { child = execFile(argv[0], argv.slice(1), { maxBuffer: 1 << 20 }, (err, stdout, stderr) => fin({ ok: !err, out: String(stdout || '').replace(/\n$/, ''), err: String(stderr || (err && err.message) || '').trim(), code: err && typeof err.code === 'number' ? err.code : null, signal: (err && err.signal) || null, late: timedOut })); }
+    catch (e) { fin({ ok: false, out: '', err: String((e && e.message) || e) }); return; }
+    tierChild.add(onExit);
+    child.on('exit', () => { tierChild.delete(onExit); onExit(); });
+    child.on('error', () => { tierChild.delete(onExit); onExit(); });   // 起不来（ENOENT 这类）时不会有 exit：这里也放手，不然 tierBusy 漏减，两次以后永远「已经有 2 个在问」
+    if (child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(input); }   // 子进程不读 stdin 就退出时，写入会 EPIPE：吞掉，不让它抛到顶层
+    t1 = setTimeout(() => { timedOut = true; try { child.kill('SIGTERM'); } catch {} }, TIER_TIMEOUT_MS);   // 记下「是到点杀的」：真 claude 收到 SIGTERM 就退，回调先到，不记的话会被当成「命令失败」（复审 15:2x）
+    t2 = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} fin({ ok: false, out: '', err: '', late: true }); }, TIER_TIMEOUT_MS + 500);
+  });
+}
+// meta：opened（开窗钟点）、claudeName（窗口登记名，khalil-xx）、picked（他这次在弹窗里选的模型 / 强度，'' = 默认）、eligible（都没选、Auto 会接手的那种）。
+// 4c 12/9 15:1x 定：开窗钟点 + 登记名是找回原话的指针（凭它们去群聊记录里找他那一句），任务原文不另存。
+function shadowTier(prompt, name, rt, meta = {}) {
+  if (!tierOn()) return;
+  const text = String(prompt || '').trim(), key = crypto.createHash('sha256').update(text).digest('hex');
+  return askTier(text, key).then((a) => {
+    const o = autoOpen(a.answered), pv = providers().claude || {};
+    const row = { at: new Date().toISOString(), opened: meta.opened || '', name, claudeName: tierClean(meta.claudeName).slice(0, 60), hash: key.slice(0, 12), len: text.length, picked: meta.picked || { model: '', effort: '' }, eligible: meta.eligible === true,
+      answered: a.answered, would: o.tier, capped: o.capped,
+      actual: { model: rt.model || pv.defaultModel || '', effort: rt.effort || pv.defaultEffort || '', viaDefault: !rt.model }, ms: a.ms, fallback: !a.answered, cached: a.cached, cooled: a.cooled, ...(a.why ? { why: tierClean(a.why) } : {}) };
+    try { fs.appendFileSync(TIER_LOG, JSON.stringify(row) + '\n'); } catch (e) { console.log(`autotier ${row.at} ${name} 写不进 auto-tier.jsonl：${e.message}`); }
+    console.log(`autotier ${row.at} ${name} ${a.answered || '-'} → ${o.tier}${o.capped ? '（heavy 封顶）' : ''} ${a.ms}ms ${a.cached ? 'cached' : a.answered ? 'judged' : 'fallback ' + (row.why || '')}`);
+  }).catch((e) => console.log(`autotier ${new Date().toISOString()} ${name} 出错：${tierClean(e && e.message)}`));   // 审查 S4：then 的回调里抛的也接住，不让没人接的 rejection 带倒服务
 }
 let judgeBusy = false;
 const judgeOn = () => CONFIG.tidyJudge && (!SANDBOX || !!process.env.CCBOARD_JUDGE);
@@ -2869,7 +3630,7 @@ async function askJudge(s) {
   let v = null, err = '', quota = false, failWhy = '';
   try {
     const cmd = process.env.CCBOARD_JUDGE || await findClaude();
-    const L = smallModelLaunch(cmd, judgeArgs());
+    const L = smallModelLaunch(cmd, judgeArgs(CONFIG.judgeModel));
     if (L.error) err = L.error;
     else {
       const r = await run(L.argv[0], L.argv.slice(1), { input: judgeInput({ title: s.title, prompt: s.prompt, text, earlier: owed ? owed.tail : '' }), timeout: 90000 });
@@ -2891,12 +3652,32 @@ function applyJudged(o) {        // 小模型说还有事要你定：这一次�
 }
 let tidyBusy = false;
 const tidyLogged = new Set();   // 只读预览时每个会话只记一次「会收」，别每 1.2 秒刷一行
+// 常设岗位名单（config 的 org.standing）：学业、值班这类常设、但不带人的窗口，架构认不出岗位，交付又常被判做完，不能自动收。
+// 名单文件最多每 CHIEF_MS 真读一次；读不懂时这一轮谁都不收（同 orgBad：名单坏了不能等于放行）。config 里有写错的条目也算读不懂。
+let standingMemo = { at: 0, r: { ok: true, err: '', roles: [] } }, standingBadAt = 0, tidyReadOk = true;
+const standingMiss = new Map(), standingSeen = new Map();
+const STANDING_BAD_MS = 600000;
+const standingOn = () => Object.keys(CONFIG.org.standing || {}).length > 0 || (CONFIG.org.standingBad || 0) > 0;
+function readHead(f) { const fd = fs.openSync(f, 'r'); try { const b = Buffer.alloc(65536); return b.subarray(0, fs.readSync(fd, b, 0, b.length, 0)).toString('utf8'); } finally { fs.closeSync(fd); } }
+function standingNow() {
+  if (Date.now() - standingMemo.at < CHIEF_MS) return standingMemo.r;
+  const r = readStanding(CONFIG.org.standing || {}, readHead, HOME, CONFIG.org.standingBad || 0);
+  standingMemo = { at: Date.now(), r }; return r;
+}
 function watchTidy() {
   const live = new Set(sessions.map((x) => x.sid));
-  if (Date.now() - PROC_T0 > 10000) { let pg = 0; for (const k of processed.keys()) if (!live.has(k)) { processed.delete(k); pg++; } if (pg) saveProcessed(); }     // 已经不在墙上的会话，它的「审完了」不用再记；起服务的头 10 秒不清（从盘上读回来的，别让还没扫全的头几轮当成都不在了）
+  if (Date.now() - PROC_T0 > 10000) sweepProcessed(live, Date.now());     // 离墙太久的会话，它的「审完了」不用再记；起服务的头 10 秒不清（从盘上读回来的，别让还没扫全的头几轮当成都不在了）
   { const now0 = Date.now(); let gone = 0;                                     // 小模型的答案：在墙上的记一下时间；不在墙上满 JUDGED_KEEP_MS 才删（car5 复审 #2：读坏一轮、刚归档又接回来都还在）
     for (const [k, x] of judged) { if (live.has(k)) x.seen = now0; else if (now0 - (x.seen || 0) > JUDGED_KEEP_MS) { judged.delete(k); gone++; } }
     if (gone) saveJudged(); }
+  // 名单里的会话不在墙上：每个（岗位, 会话号）每天一行。等对过一次 tmux 窗格、墙上会话对齐了才数（sessions 已经去掉归档的）。
+  // 去抖（presentIds）：连续不在墙上满 10 秒、服务起来满 10 秒才算；读不到会话登记的那一拍不数（同 watchGone）。名单读不懂在这里记，autoTidy 关着、没人到点也看得到。
+  // 只读预览不写这两种告警行（它和线上共用日志时会多出一行）
+  if (panesAt && standingOn() && !READONLY) {
+    const r = standingNow(), t = Date.now();
+    if (!r.ok) { if (t - standingBadAt >= STANDING_BAD_MS) { standingBadAt = t; console.log(`tidy-standing-bad ${new Date(t).toISOString()} ${r.err}`); } }
+    else if (tidyReadOk) for (const l of missingLines(r, presentIds(r, live, t, standingSeen, PROC_T0), t, standingMiss)) console.log(l);
+  }
   if (!CONFIG.autoTidy || tidyBusy) return;              // archiveSession 里会再扫一遍：tidyBusy 挡住那一层
   const now = Date.now(), watching = now - uiFocusAt < 6000;   // 他正看着总控台：卡片不在他眼前消失，等他离开再收
   // 他看着的时候小模型照问（11/17 car5）：问不会让卡片消失；fast 线也要先问了，离开那一刻同一拍到点的能一起收，不用再一个个等回答
@@ -2913,10 +3694,17 @@ function watchTidy() {
   const spawned = (sid) => { if (!kids) { kids = new Map(); for (const x of sessions) { const by = spawnedBy(x.tmux); if (by && by !== x.sid) kids.set(by, (kids.get(by) || 0) + 1); } } return kids.get(sid) || 0; };
   const hold = (s, line, why) => { const k = 'hold:' + s.sid + '@' + s.resultAt + ':' + why.slice(0, 6); if (!tidyLogged.has(k)) { tidyLogged.add(k); console.log(`tidy ${new Date().toISOString()} hold ${s.sid.slice(0, 8)} ${line} 不收：${why}`); } };
   if (!panesAt) return;                                  // 还没对过一次 tmux 窗格：谁开的谁还认不出（复审 #4：重启头几秒父窗口会被收），这一拍先不收也不问
+  let stand = null;
   for (const s of sessions) {
     const d = tidyDue(s, now); if (!d) continue;
     const role = seated(s.sid); if (orgBad) return;
     if (role) { const k = 'seat:' + s.sid + '@' + s.resultAt; if (!tidyLogged.has(k)) { tidyLogged.add(k); console.log(`tidy ${new Date().toISOString()} seat ${s.sid.slice(0, 8)} ${d.from || d.line} 不收：它是${{ chief: '总管', lead: '负责人', head: '分支负责人' }[role]}`); } continue; }
+    if (standingOn()) {
+      if (!stand) stand = standingNow();
+      if (!stand.ok) return;                               // 名单读不懂：这一轮谁都不收（tidy-standing-bad 在上面每拍那一块记）
+      const sr = standingRole(s.sid, stand);
+      if (sr) { const k = 'standing:' + s.sid + '@' + s.resultAt; if (!tidyLogged.has(k)) { tidyLogged.add(k); console.log(`tidy ${new Date().toISOString()} standing ${s.sid.slice(0, 8)} ${d.from || d.line} 不收：常设岗位（${sr}）`); } continue; }
+    }
     const nk = spawned(s.sid); if (nk) { hold(s, d.from || d.line, '它开的 ' + nk + ' 个窗口还在墙上'); continue; }
     if (d.line === 'hold') { hold(s, d.from, d.why); continue; }
     if (d.line === 'judge') { if (!judgeBusy) askJudge(s); continue; }                     // 一次只问一个，问完下一轮扫描再看答案
@@ -2974,8 +3762,108 @@ async function lastReplMode(file, sid) {
   finally { if (fh) await fh.close().catch(() => {}); }
 }
 
+// ── 接回之前先看旧窗格真死了没有（12/1、12/3、12/4 三次「全部接回」时 load 157 / 440 / 181：同一段对话开出三个窗格、另一段两个，旧的都还活着，成了永远「启动中」的孤儿）──
+// 旧窗格 = 记成进程退出时记下的那个（it.was），加上现在登记 / tap 里会话号就是它的窗格。每个只问它自己那台 tmux（带截止，同 refreshPanes）：
+//   · 枚举成功、列表里有它、窗格进程在 → 活着；
+//   · 枚举成功列表里没有它、套接字文件不在、或窗格进程确定死了（ESRCH）→ 死了；
+//   · 其余（超时、连不上又看不出进程死活）→ 说不准。过载时套接字超时不算死。
+async function paneFate(name, sock, pid) {
+  const s = sock || sockFor(name);
+  const r = await runBounded(TMUX_BIN, ['-u', '-S', s, 'list-panes', '-a', '-F', '#{session_name}\t#{pane_pid}\t#{window_activity}\t#{session_created}'], { env: TMUX_ENV, deadline: LIST_DEADLINE_MS, killAfter: LIST_KILL_MS });
+  if (r.ok) {
+    const row = r.out.split('\n').map((l) => l.split('\t')).find((x) => x[0] === name);
+    if (!row) return { fate: 'dead', why: 'tmux 里没有它' };
+    const p = Number(row[1]);
+    if (pidGone(p)) return { fate: 'dead', why: '窗格的进程不在了' };
+    return { fate: 'alive', sock: s, pid: p, act: (Number(row[2]) || 0) * 1000, created: (Number(row[3]) || 0) * 1000 };
+  }
+  if (sockMissing(s)) return { fate: 'dead', why: '套接字文件不在' };
+  if (pidGone(pid)) return { fate: 'dead', why: '窗格的进程不在了' };
+  // macOS 上 tmux 的监听队列（128）满了，connect 也回 ECONNREFUSED，tmux 打印的正是 no server running：过载时 tmux 其实还在。
+  // 所以只有窗格进程号不知道时才按「连接被拒 / 没有服务」判死；进程号知道、还活着的落到下面「说不准」
+  if (!(pid > 1) && /no server running|Connection refused/i.test(String(r.err || ''))) return { fate: 'dead', why: '那台 tmux 已经不在（' + (/refused/i.test(r.err) ? '连接被拒' : '没有服务') + '）' };
+  return { fate: 'unsure', why: r.timedOut ? 'tmux 枚举超时' : 'tmux 没应答：' + String(r.err || '').replace(/\s+/g, ' ').trim().slice(0, 60) };
+}
+const provKind = (it) => (it.provider === 'droid' ? 'droid' : it.provider === 'antigravity' ? 'agy' : it.provider === 'codex' ? 'codex' : 'claude');
+// 活着的：把登记领回到最新有动静的那个、删掉归档那条、不开新窗格（其余活着的记 *-dup，不关）；说不准的：不开新的、也不算死，回错等他过一会儿再点；都死了（或没有旧窗格）交回 null 照旧开新窗格。
+// 调用方已经同步占住（state = restoring），说不准时这里放回 archived
+async function keepOld(sid, it, dir) {
+  const kind = provKind(it), now = () => new Date().toISOString(), s8 = sid.slice(0, 8);
+  const cand = new Map(), claudePanes = new Set(panePid.values());
+  if (it.was && typeof it.was.tmux === 'string' && /^ccb-[\w-]+$/.test(it.was.tmux)) cand.set(it.was.tmux, { sock: typeof it.was.sock === 'string' && it.was.sock ? it.was.sock : null, pid: Number(it.was.pid) || 0 });
+  for (const p of panes) {
+    if (cand.has(p.name)) continue;
+    const mine = kind === 'droid' ? (Object.hasOwn(droids, p.name) ? droids[p.name].sid === sid   // 登记丢了的：按起它的命令里 --resume <会话号> 认；登记成别家（Antigravity / Codex / 有 Claude 会话）的窗格不认，同 orphanPane
+        : !Object.hasOwn(agys, p.name) && !Object.hasOwn(agents, p.name) && !claudePanes.has(p.name) && resumeOf(p.cmd) === sid)
+      : kind === 'agy' ? (Object.hasOwn(agys, p.name) && agys[p.name].cid === sid) || (readAgyTap(p.name) || {}).cid === sid : false;
+    if (mine) cand.set(p.name, { sock: p.sock, pid: p.pid });
+  }
+  if (!cand.size) return null;
+  const seen = await Promise.all([...cand].map(async ([name, c]) => ({ name, ...(await paneFate(name, c.sock, c.pid)) })));
+  for (const x of seen) if (x.fate === 'alive' && (kind === 'claude' || kind === 'codex')) {   // Claude / Codex：窗格里已经换成别的会话（他在里面 /resume 了别的）就不算这段对话的窗格
+    let d = null; try { d = JSON.parse(fs.readFileSync(path.join(SESS_DIR, x.pid + '.json'), 'utf8')); } catch {}
+    if (d && d.sessionId && d.sessionId !== sid) { x.fate = 'dead'; x.why = '窗格里换成了别的会话'; }
+    else if (kind === 'claude' && !(d && d.sessionId === sid)) { x.fate = 'unsure'; x.why = '窗格在，读不到里面 claude 的会话登记'; }   // Claude 回不回得到墙上只看这份登记：读不到就领回，卡片哪儿都不在、归档那条也删了。Codex 没有这份登记，照旧按窗格活着算
+  }
+  for (const x of seen) if (x.fate === 'alive' && (kind === 'droid' || kind === 'agy')) {   // 登记着别的会话号的窗格不是这段对话的
+    const reg = kind === 'droid' ? (Object.hasOwn(droids, x.name) ? droids[x.name].sid : null) : (Object.hasOwn(agys, x.name) ? agys[x.name].cid : null);
+    if (reg && reg !== sid) { x.fate = 'dead'; x.why = '窗格登记的是别的会话'; }
+  }
+  const alive = newestFirst(seen.filter((x) => x.fate === 'alive')), unsure = seen.filter((x) => x.fate === 'unsure');
+  if (alive.length) {
+    const w = alive[0];
+    noteDups(kind, sid, w.name, alive.slice(1).map((x) => x.name));
+    if (kind === 'droid' && !Object.hasOwn(droids, w.name)) {
+      const k = it.droid && typeof it.droid === 'object' ? it.droid : null;
+      droids[w.name] = { cwd: dir, at: Date.now(), prompt: it.prompt || '', sid, file: it.file || null, ...(k && (k.model || k.effort) ? { model: k.model || null, effort: k.effort || null } : {}), restored: 'reclaim' }; saveDroids();
+    } else if (kind === 'agy' && !Object.hasOwn(agys, w.name)) {
+      agys[w.name] = { cwd: dir, at: Date.now(), prompt: it.prompt || '', cid: sid, file: it.file || null, model: null, restored: 'reclaim', ...(agyCmdAuto((panes.find((p) => p.name === w.name) || {}).cmd) ? { auto: true } : {}) }; ensureAgySettings(w.name); saveAgys();
+    } else if (kind === 'codex' && !Object.hasOwn(agents, w.name)) { agents[w.name] = { cwd: dir, at: Date.now(), prompt: it.prompt || '', sid, rollout: it.file }; saveAgents(); }
+    if (archive.items[sid] === it) { delete archive.items[sid]; saveArchive(); }
+    sockOf.set(w.name, w.sock);
+    console.log(`${kind}-reclaim ${now()} ${w.name} ${s8} 旧窗格还活着：领回它，不开新的`);
+    await refreshPanes();
+    return { ok: true, resumed: true, reclaimed: true, name: w.name };
+  }
+  if (unsure.length) {
+    if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; saveArchive(); }   // 问旧窗格那几秒里别处可能把 restoring 写进了盘
+    console.log(`${kind}-unsure ${now()} ${unsure.map((x) => x.name).join(',')} ${s8} 旧窗格说不准死没死（${unsure[0].why}）：先不开新的`);
+    return { ok: false, unsure: true, old: unsure[0].name, error: '旧窗格 ' + unsure[0].name + ' 还说不准在不在（' + unsure[0].why + '），先不开新的，过一会儿再点接回' };
+  }
+  for (const x of seen) console.log(`${kind}-was ${now()} ${x.name} ${s8} 旧窗格真死了（${x.why}）：开新窗格接回`);
+  return null;
+}
+// 先同步占住再去问旧窗格（问一次最多约 5 秒）：这期间再点接回、排队接回拿到的是 restoring，不会两边都去开。
+// guarding 标着「还在问」：这时它还没接成（问完可能是说不准、放回归档），再来的接回不能回「接回了」。不可枚举，存盘时不写进 archive.json
+async function guardOld(sid, it, dir) {
+  it.state = 'restoring'; delete it.restoreAt; delete it.observing;
+  if (it.was && typeof it.was.tmux === 'string') it.tmux = it.was.tmux;
+  Object.defineProperty(it, 'guarding', { value: true, writable: true, configurable: true, enumerable: false });
+  try { return await keepOld(sid, it, dir); } finally { delete it.guarding; }
+}
+
+// 清理期间继续占住条目，扫描不能提前结算。只用本次开窗成功返回的套接字，绝不回退到旧窗格。
+async function rollbackRestore(sid, it, name, opened) {
+  delete it.restoreAt;
+  if (opened?.ok && opened.sock) {
+    try {
+      const r = await tmuxAt(opened.sock, ['kill-session', '-t', '=' + name]);
+      if (!r.ok) console.error('restore cleanup', name, r.err);
+    } catch (e) { console.error('restore cleanup', name, e); }
+    if (sockOf.get(name) === opened.sock) sockOf.delete(name);
+    launches.delete(name);
+    try {
+      if (it.provider === 'codex' && agents[name]?.sid === sid) { delete agents[name]; saveAgents(); }
+      if (it.provider === 'droid' && droids[name]?.sid === sid) { delete droids[name]; saveDroids(); }
+    } catch (e) { console.error('restore registration', name, e); }
+  }
+  if (archive.items[sid] !== it || it.state !== 'restoring') return;
+  it.state = 'archived'; delete it.tmux;
+  try { saveArchive(); } catch (e) { console.error('restore rollback', name, e); }
+}
+
 async function unarchive(sid, human = false) {   // human：/api/unarchive 按 Origin / 配对手机给；排队接回按点「全部接回」的那一下是不是他本人（c.human）。默认不放行（FIX-1：原来默认 true，没带 Origin 的 /api/crash restore 能替他把 agy 接回）
-  await acctWait();                                // 先等号表（只在服务刚起的头一两秒真的等）；放在最前面，下面「先同步占住」那段照旧不隔 await
+  if (archiveBlocked) return { ok: false, error: archiveBlocked };
   const it = archive.items[sid];
   if (!it) return { ok: false, error: '归档里没有它' };
   if (it.state === 'archiving') {                   // 还没真停：直接放回墙上
@@ -2983,7 +3871,7 @@ async function unarchive(sid, human = false) {   // human：/api/unarchive 按 O
     delete archive.items[sid]; saveArchive(); scanSessions();
     return { ok: true, resumed: false };
   }
-  if (it.state === 'restoring') return { ok: true, resumed: true, name: it.tmux };
+  if (it.state === 'restoring') return it.guarding ? { ok: false, guarding: true, error: '正在看旧窗格在不在，稍等再点' } : { ok: true, resumed: true, name: it.tmux };
   const dir = it.cwd && fs.existsSync(it.cwd) ? it.cwd : HOME;   // 已经停了：在后台把这段对话重新接上
   if (it.provider === 'codex' && !CONFIG.codex) return { ok: false, error: 'Codex 没有打开（config.json 的 codex）' };
   if (it.provider === 'droid') return CONFIG.droid ? unarchiveDroid(sid, it, dir) : { ok: false, error: 'Droid 没有打开（config.json 的 droid）' };
@@ -3005,29 +3893,37 @@ async function unarchive(sid, human = false) {   // human：/api/unarchive 按 O
     }
     if (acct && !acct.ready) return { ok: false, error: '钥匙串里还没有「' + acct.name + '」的 token' };
   }
-  let name = newName();
-  it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now();   // 先同步占住：排队接和他手点同一个、双击，都只会接一次（下面几个 await 期间别人看到的已经是 restoring）
-  const cm = it.provider !== 'codex' && !gemM && await lastReplMode(it.file || locate(sid, it.cwd), sid);   // 所有接回（单张卡、一起退出后的排队接回）都从这里过：上次是 Code Mode 的，接回来还是
-  // 名字（11/24）：原来那个现在没人用就还给它。原来是 derived 写法、可工作目录已经不在（退回主目录开）的，照现在的目录另起一个，写法和目录对得上
-  const nm = it.provider === 'codex' || !(await claudeHasName()) ? null : pickName(dir, typeof it.name === 'string' && (it.named || autoNamed(it.name, dir)) ? it.name : null);
-  const tail = nm ? ['--name', nm.name, '--resume', sid] : ['--resume', sid];   // --name 在 --resume 前面；Gemini 的外壳原样经 "$@" 交给 claude。claude 不认 --name 就是原来的 --resume <sid>（S2）
-  const cl = it.provider === 'codex' ? null : [await findClaude(), ...tail];   // Codex 不找 claude（第一次找可能等到 15 秒，接回的看护是 12 秒）
-  let cmd = it.provider === 'codex' ? [codexBin || 'codex', 'resume', sid] : gemM ? geminiArgv(gemM, cl[0], tail) : wrapLaunch(acct, cm ? withCodeMode(cl) : cl);
-  let r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...cmd]);   // 接回来的也是自己一台 tmux
-  if (r.gone && cl) {                               // 一开就退了：和 newSession 一样重开一次。先占上新名字、重新计 12 秒（重开前那几秒别人再点接回，拿到的是要开的那个）
-    const was = name; name = newName(); if (archive.items[sid] === it) { it.tmux = name; it.restoreAt = Date.now(); }
-    if (gemM) cmd = geminiArgv(gemM, await refindClaude(was), tail); else cmd[cmd.length - cl.length] = await refindClaude(was);   // 名字不换：前一个已经退了，它还占着
-    r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...cmd]);
+  let name, r, nm;
+  try {
+    const kept = await guardOld(sid, it, dir); if (kept) return kept;   // 旧窗格还活着（领回）或说不准（不开新的）
+    name = newName();
+    it.tmux = name;   // 先存名字防止重复开窗。开窗成功后再开始计时。
+    saveArchive();
+    const cm = it.provider !== 'codex' && !gemM && await lastReplMode(it.file || locate(sid, it.cwd), sid);   // 所有接回（单张卡、一起退出后的排队接回）都从这里过：上次是 Code Mode 的，接回来还是
+    // 名字（11/24）：原来那个现在没人用就还给它。原来是 derived 写法、可工作目录已经不在（退回主目录开）的，照现在的目录另起一个，写法和目录对得上
+    nm = it.provider === 'codex' || !(await claudeHasName()) ? null : pickName(dir, typeof it.name === 'string' && (it.named || autoNamed(it.name, dir)) ? it.name : null);
+    const tail = nm ? ['--name', nm.name, '--resume', sid] : ['--resume', sid];   // --name 在 --resume 前面；Gemini 的外壳原样经 "$@" 交给 claude。claude 不认 --name 就是原来的 --resume <sid>（S2）
+    const cl = it.provider === 'codex' ? null : [await findClaude(), ...tail];   // Codex 不找 claude（第一次找可能等到 15 秒，接回的看护是 12 秒）
+    let cmd = it.provider === 'codex' ? [codexBin || 'codex', 'resume', sid] : gemM ? geminiArgv(gemM, cl[0], tail) : wrapLaunch(acct, cm ? withCodeMode(cl) : cl);
+    r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...cmd]);   // 接回来的也是自己一台 tmux
+    if (r.gone && cl) {                               // 一开就退了：和 newSession 一样重开一次。先存新名字。
+      const was = name; name = newName(); if (archive.items[sid] === it) { it.tmux = name; saveArchive(); }
+      if (gemM) cmd = geminiArgv(gemM, await refindClaude(was), tail); else cmd[cmd.length - cl.length] = await refindClaude(was);   // 名字不换：前一个已经退了，它还占着
+      r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...cmd]);
+    }
+    if (!r.ok) { if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; saveArchive(); } return r.gone ? { ok: false, error: gemM ? GONE_GEM_MSG : cl ? claudeGoneMessage(cmd[cmd.length - cl.length]) : '会话一开就退了' } : r; }
+    if (it.provider === 'codex') { agents[name] = { cwd: dir, at: Date.now(), prompt: it.prompt || '', sid, rollout: it.file }; saveAgents(); }
+    else if (CONFIG.autoTrust) autoTrust(name).catch(() => {});   // 11/15：恢复出来的窗口也要过信任框（主目录的信任不存）和可能有的首次向导，以前只有 newSession 点
+    launches.set(name, { at: Date.now(), prompt: '恢复「' + it.title + '」', cwd: dir });
+    if (acct) console.log(`account ${new Date().toISOString()} ${name} ${acct.id} ${accountSource} resume`);
+    if (cm) console.log(`codemode ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)} on`);
+    if (gemM) console.log(`gemini ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)} ${gemM}`);
+    if (nm) console.log(`name ${new Date().toISOString()} ${name} ${rpName(nm.name)} resume ${sid.slice(0, 8)} ${nm.how}${it.name && nm.how !== 'orig' ? ' (原来的 ' + rpName(it.name) + (it.named || autoNamed(it.name, dir) ? ' 有人在用' : ' 和现在的目录对不上') + ')' : ''}`);
+    it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now(); saveArchive();
+  } catch (e) {
+    await rollbackRestore(sid, it, name, r);
+    throw e;
   }
-  if (!r.ok) { if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; } return r.gone ? { ok: false, error: gemM ? GONE_GEM_MSG : cl ? GONE_MSG : '会话一开就退了' } : r; }
-  if (it.provider === 'codex') { agents[name] = { cwd: dir, at: Date.now(), prompt: it.prompt || '', sid, rollout: it.file }; saveAgents(); }
-  else if (CONFIG.autoTrust) autoTrust(name).catch(() => {});   // 11/15：恢复出来的窗口也要过信任框（主目录的信任不存）和可能有的首次向导，以前只有 newSession 点
-  launches.set(name, { at: Date.now(), prompt: '恢复「' + it.title + '」', cwd: dir });
-  if (acct) console.log(`account ${new Date().toISOString()} ${name} ${acct.id} ${accountSource} resume`);
-  if (cm) console.log(`codemode ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)} on`);
-  if (gemM) console.log(`gemini ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)} ${gemM}`);
-  if (nm) console.log(`name ${new Date().toISOString()} ${name} ${rpName(nm.name)} resume ${sid.slice(0, 8)} ${nm.how}${it.name && nm.how !== 'orig' ? ' (原来的 ' + rpName(it.name) + (it.named || autoNamed(it.name, dir) ? ' 有人在用' : ' 和现在的目录对不上') + ')' : ''}`);
-  it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now(); saveArchive();
   await refreshPanes();
   return { ok: true, resumed: true, name, ...(nm ? { claudeName: nm.name } : {}) };
 }
@@ -3037,37 +3933,54 @@ async function unarchive(sid, human = false) {   // human：/api/unarchive 按 O
 async function unarchiveDroid(sid, it, dir) {
   if (!droidBin) return { ok: false, error: '这台机器上没找到 droid 命令' };
   if (!SID_RE.test(sid)) return { ok: false, error: '会话号的写法不对' };
-  const name = newName();
-  const k = it.droid && typeof it.droid === 'object' ? { model: typeof it.droid.model === 'string' ? it.droid.model : '', effort: typeof it.droid.effort === 'string' ? it.droid.effort : '' } : null;
-  it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now();
-  const at = Date.now(), r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, droidBin, '--resume', sid, '--cwd', dir]);
-  if (!r.ok) { if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; } return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
-  droids[name] = { cwd: dir, at, prompt: it.prompt || '', sid, file: it.file || null, ...(k && (k.model || k.effort) ? { model: k.model || null, effort: k.effort || null } : {}) }; saveDroids();
-  launches.set(name, { at, prompt: '恢复「' + it.title + '」', cwd: dir, provider: 'droid' });
-  it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now(); saveArchive();
+  let name, r;
+  try {
+    const kept = await guardOld(sid, it, dir); if (kept) return kept;
+    name = newName();
+    const k = it.droid && typeof it.droid === 'object' ? { model: typeof it.droid.model === 'string' ? it.droid.model : '', effort: typeof it.droid.effort === 'string' ? it.droid.effort : '' } : null;
+    it.tmux = name;
+    saveArchive();
+    const at = Date.now();
+    r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, droidBin, '--resume', sid, '--cwd', dir]);
+    if (!r.ok) { if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; saveArchive(); } return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
+    droids[name] = { cwd: dir, at, prompt: it.prompt || '', sid, file: it.file || null, ...(k && (k.model || k.effort) ? { model: k.model || null, effort: k.effort || null } : {}) }; saveDroids();
+    launches.set(name, { at, prompt: '恢复「' + it.title + '」', cwd: dir, provider: 'droid' });
+    it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now(); saveArchive();
+  } catch (e) {
+    await rollbackRestore(sid, it, name, r);
+    throw e;
+  }
+  console.log(`droid ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)}`);   // restoreProviders 认这一行
   await refreshPanes();
   return { ok: true, resumed: true, name };
 }
 
 // 接回 Antigravity：agy --conversation <会话号>，只重开终端、不往里打字。tap 照样挂上（新的 tmux 名、新的设置文件）
 async function unarchiveAgy(sid, it, dir, human) {
-  const bad = agyReject({}, human); if (bad) return { ok: false, error: bad };
+  const bad = agyReject({}, agyHuman(human)); if (bad) return { ok: false, error: bad };
   if (!agyBin) return { ok: false, error: '这台机器上没找到 agy 命令' };
   if (!SID_RE.test(sid)) return { ok: false, error: '会话号的写法不对' };
-  const name = newName();
-  it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now();
+  const auto = human !== true, name = newName();   // 不是他本人接回的：和 newAgy 同一道机械上限、同一个计数，在 guardOld（第一个 await）之前数、占位
+  const capNo = auto ? agyAutoGate() : ''; if (capNo) { console.log(`agy ${new Date().toISOString()} - reject cap resume ${sid.slice(0, 8)} ${capNo}`); return { ok: false, error: capNo }; }
+  if (auto) agyHold(name, { prompt: '恢复「' + it.title + '」', cwd: dir });
+  const kept = await guardOld(sid, it, dir);
+  if (kept) { if (auto) { agyUnhold(name); if (kept.reclaimed && Object.hasOwn(agys, kept.name) && agys[kept.name].auto !== true) { agys[kept.name].auto = true; saveAgys(); } } return kept; }   // 领回旧窗格：不开新的，占位还掉；自动领回的照样算进自动的
+  it.tmux = name;
   const at = Date.now();
-  agys[name] = { cwd: dir, at, prompt: it.prompt || '', cid: sid, file: it.file || null, model: null, opening: true };   // 占位：开窗口这两秒里闸也认得出它
-  const r = await openAgy(name, dir, { cid: sid });
-  if (!r.ok) { delete agys[name]; if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; } return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
+  agys[name] = { cwd: dir, at, prompt: it.prompt || '', cid: sid, file: it.file || null, model: null, opening: true, ...(auto ? { auto: true } : {}) };   // 占位：开窗口这两秒里闸也认得出它（接回）
+  const skip = agySkip(human);
+  const r = await openAgy(name, dir, { cid: sid, skip });
+  if (!r.ok) { delete agys[name]; agyUnhold(name); if (archive.items[sid] === it) { it.state = 'archived'; delete it.tmux; delete it.restoreAt; saveArchive(); } return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
   if (agys[name]) delete agys[name].opening; saveAgys();
-  launches.set(name, { at, prompt: '恢复「' + it.title + '」', cwd: dir, provider: 'antigravity' });
+  launches.set(name, { at, prompt: '恢复「' + it.title + '」', cwd: dir, provider: 'antigravity', ...(auto ? { auto: true } : {}) });
   it.state = 'restoring'; it.tmux = name; it.restoreAt = Date.now(); saveArchive();
   console.log(`agy ${new Date().toISOString()} ${name} resume ${sid.slice(0, 8)}`);
+  if (skip) trustAgyNoted(name);   // 接回同样：文件夹可能已经不在他的信任表里
   await refreshPanes();
   return { ok: true, resumed: true, name };
 }
 async function deleteSession(sid) {
+  if (archiveBlocked) return { ok: false, error: archiveBlocked };
   const s = allSessions.find((x) => x.sid === sid);
   const it = archive.items[sid];
   if (!s && !it) return { ok: false, error: '找不到这个会话' };
@@ -3106,12 +4019,12 @@ function dropArchived(sid, it) {
   if (it.droid) dropDroidSettings(it.droid.settings);
   delete archive.items[sid];
   archive.dropped = (archive.dropped || []).filter((x) => Date.now() - x.at < KEEP_DELETED_DAYS * 86400000);
-  archive.dropped.unshift({ sid, title: it.title, prompt: it.prompt, why: it.why, note: it.note, at: Date.now(), moved });
+  archive.dropped.unshift({ sid, title: it.title, cwd: it.cwd || null, prompt: it.prompt, ...archiveNames(it), why: it.why, note: it.note, at: Date.now(), moved });   // cwd：手机认「目录名 + 十六进制」的自动名要它（12/4）
   archive.dropped = archive.dropped.slice(0, 200);
   saveArchive(); tracks.delete(sid); codexTracks.delete(sid); droidTracks.delete(sid); agyTracks.delete(sid); scanSessions();
   purgeSessionTmp(sid);
 }
-function purgeDeleted() {
+function purgeDeleted(expire = true) {
   if (READONLY) return;
   try {
     for (const f of fs.readdirSync(DELETED_DIR)) {
@@ -3122,6 +4035,38 @@ function purgeDeleted() {
   for (const it of Object.values(archive.items)) {          // 留着的：归档满 KEEP_TMP_MS 再清临时目录（还在归档中 / 正在接回的不碰）
     if (it.state === 'archived' && Date.now() - (it.archivedAt || 0) > KEEP_TMP_MS) purgeSessionTmp(it.sid);
   }
+  if (expire) expireArchive();
+}
+
+// ───────────── 归档只留 N 天（12/9 Khalil：「我觉得只用保留三天内的就够了吧」）─────────────
+// 规则全在 archive-expire.mjs；这里只接线：删条目、写日志、存一次盘。列表（/api/archive、/api/state 的 archived）只算 archiveKeepDays 天内的。
+// 试验场不跑（只读的在 purgeDeleted 开头就回了），除非给了只给测试用的 CCBOARD_COLD_TEST：它的值是测试的「冷盘挂载点」，挂载判断只认这一个路径；只在假主目录里认
+const COLD_TEST = coldTestPath({ sandbox: SANDBOX, home: HOME, realHome: REAL_HOME, value: process.env.CCBOARD_COLD_TEST || '' });
+if (COLD_TEST) console.log(`archive-expire cold-test ${COLD_TEST}`);
+// 启动那一轮等外壳连上以后再跑；一轮有 budget 留下、又挪成过东西的，隔几分钟再跑一轮过期（不等 12 小时；没进展就等 12 小时那一轮）。试验场可以改短
+const EXPIRE_DELAY_MS = (SANDBOX && Number(process.env.CCBOARD_EXPIRE_DELAY_MS)) || 60_000;
+const EXPIRE_RETRY_MS = (SANDBOX && Number(process.env.CCBOARD_EXPIRE_RETRY_MS)) || 5 * 60_000;
+let expireRetry = null;
+const archShown = (x) => archiveShown(x, Date.now(), CONFIG.archive);
+function expireArchive() {
+  if (READONLY || (SANDBOX && !COLD_TEST) || !CONFIG.archive.keepDays) return null;
+  const io = { alive: sidAlive, locate, ...(COLD_TEST ? { mounted: (m) => path.resolve(m) === path.resolve(COLD_TEST) } : {}) };
+  let r;
+  try { r = runExpire({ items: archive.items, now: Date.now(), conf: CONFIG.archive, io, projDir: PROJ_DIR }); }
+  catch (e) { console.log(`archive-expire error ${String(e && e.message).replace(/[\r\n]/g, ' ')}`); return null; }
+  if (r.cold && !r.cold.ok) console.log(coldLine(CONFIG.archive.coldMount, r.cold.why));
+  for (const n of r.notes) console.log(`archive-expire kept ${n}`);
+  if (r.budget) console.log(budgetLine(r));
+  for (const sid of r.drop) {
+    const it = archive.items[sid]; if (!it) continue;
+    if (it.droid) dropDroidSettings(it.droid.settings);
+    delete archive.items[sid]; tracks.delete(sid); codexTracks.delete(sid); droidTracks.delete(sid); agyTracks.delete(sid);
+  }
+  if (r.drop.length) saveArchive();
+  for (const sid of r.drop) purgeSessionTmp(sid);
+  console.log(expireLine(r));
+  if (shouldRetry(r) && !expireRetry) { expireRetry = setTimeout(() => { expireRetry = null; expireArchive(); }, EXPIRE_RETRY_MS); expireRetry.unref(); }
+  return r;
 }
 
 // ───────────── 会话的临时目录 ─────────────
@@ -3143,22 +4088,53 @@ function purgeSessionTmp(sid) {
   return n;
 }
 function sidAlive(sid) {           // 不只看 allSessions：服务刚起时它还是空的（启动那次 purgeDeleted 在第一轮扫描之前），直接读会话登记
-  if (allSessions.some((x) => x.sid === sid && alive(x.pid))) return true;
+  if (allSessions.some((x) => x.sid === sid && bootIgnore.get(sid) !== x.pid && alive(x.pid))) return true;
   let regs = []; try { regs = fs.readdirSync(SESS_DIR).filter((f) => /^\d+\.json$/.test(f)); } catch {}
   for (const f of regs) {
     if (!alive(Number(f.slice(0, -5)))) continue;
-    try { if (JSON.parse(fs.readFileSync(path.join(SESS_DIR, f), 'utf8')).sessionId === sid) return true; } catch {}
+    try {
+      const d = JSON.parse(fs.readFileSync(path.join(SESS_DIR, f), 'utf8'));
+      if (d.sessionId === sid && !oldRegistration(d, bootAt) && bootIgnore.get(d.sessionId) !== (d.pid ?? Number(f.slice(0, -5)))) return true;
+    } catch {}
   }
   return false;
 }
 
+function executableFile(file) {
+  try { fs.accessSync(file, fs.constants.X_OK); return fs.statSync(file).isFile(); }
+  catch { return false; }
+}
+async function binOptions(name, searchPath) {
+  // 用合并后的 PATH 查外部命令。-f 跳过用户启动文件，避免再次覆盖 PATH。
+  const env = searchPath ? { ...process.env, PATH: searchPath } : undefined;
+  const r = await run('/bin/zsh', ['-fc', 'whence -p -- "$1"', 'cc-board', name], { input: '', env });
+  const dirs = SANDBOX ? process.env.CCBOARD_BIN_FALLBACKS : undefined;   // 换兜底清单只在试验场认（线上设成空串会关掉全部兜底）
+  const candidates = dirs === undefined ? fallbacks(name, HOME) : dirs.split(':').filter(Boolean).map(dir => path.join(dir, name));
+  return { name, lookup: r.ok ? parseShellPath(r.out) : null, exists: executableFile, candidates };
+}
+function recordBin({ name, lookup, candidates }, bin) {
+  const prefix = `${name} ${new Date().toISOString()}`;
+  if (!bin) {
+    const tried = [lookup || 'PATH', ...candidates].join('、');
+    console.log(name === 'claude' ? `${prefix} 找不到 claude（试过：${tried}）` : `bin ${new Date().toISOString()} ${name} 没找到（试过：${tried}）`);
+    return null;
+  }
+  // 登录 shell 没给出这个目录时，同一目录里的工具也要能在新会话中调用。
+  TMUX_ENV.PATH = mergePath(TMUX_ENV.PATH, path.dirname(bin.path));
+  console.log(`bin ${new Date().toISOString()} ${name} ${bin.path}（${bin.how}）`);   // 单独一行：droid / agy 原来那行（droid … bin <路径>、agy … bin <路径> models N）格式不变，测试和看守按它认
+  return bin.path;
+}
+
+// 12/16 第四次复审后：撤掉第 2、3 轮的查找序号，回到旧版的写法，只加两条：
+// 缓存里只放查到的绝对路径，每次用之前确认它还能执行，不能执行就当没缓存、重新查（更新时旧程序先挪走）；
+// 没找到、退回裸 claude 的那次不写缓存，下一次照样重新查。已知风险（首审第 8 条）：两次重开并发时谁后查完谁写缓存，较早开始的旧结果可能盖掉新结果
 let claudeBin = null;
-async function findClaude() {
-  if (claudeBin) return claudeBin;
-  const r = await run('/bin/zsh', ['-lc', 'command -v claude']);
-  const p = r.out.split('\n').map((x) => x.trim()).filter((x) => x.startsWith('/')).pop();
-  claudeBin = p || 'claude';
-  return claudeBin;
+async function findClaude({ refresh = false, searchPath } = {}) {
+  if (claudeBin && !refresh && executableFile(claudeBin)) return claudeBin;
+  const opts = await binOptions('claude', searchPath);
+  const bin = recordBin(opts, pickBin('claude', opts));
+  if (bin) claudeBin = bin;
+  return bin || 'claude';
 }
 // 脚本在、config 里也开着，Gemini 模型才出现在下拉里、才能开
 const geminiOn = () => !!CONFIG.gemini && fs.existsSync(CONFIG.gemini);
@@ -3170,12 +4146,22 @@ function geminiArgv(model, claude, rest) {
 }
 const GONE_GEM_MSG = 'Gemini 会话一开就退了（claude 可能正在更新，或 claude-gemini 没起来：看 claude-gemini 转接层的日志），重开一次也没起来，过一会儿再试';
 // 新开的会话一开就退了：多半是 claude 那一刻正被自动更新换掉（不止一次撞上过）。等 RESPAWN_MS 让更新写完，
-// 丢掉缓存的路径重新找（缓存是服务起来后第一次找到的，更新那一秒找到的可能是空的、退回成光秃秃的 claude），调用方再换个新名字开一次。
+// 重开绕过缓存，等登录 PATH 和命令查找都结束才换掉旧值，其他调用在这期间仍能读缓存。
 // 不用原来的名字：那台 tmux 的看护在它退出后会 rm -f 那个套接字路径，同名新服务器的套接字可能被它删掉
 async function refindClaude(name) {
   console.log(`launch ${new Date().toISOString()} ${name} 一开就退了，${RESPAWN_MS} ms 后重新找 claude、换个名字再开一次`);
-  await sleep(RESPAWN_MS); claudeBin = null;
-  return findClaude();
+  await sleep(RESPAWN_MS);
+  let searchPath;
+  if (!(SANDBOX && process.env.CCBOARD_LOGIN_PATH === '0')) {
+    const r = await runBounded('/bin/zsh', ['-ilc', `print -r -- "${PATH_MARK}$PATH"`], { deadline: 5000 });
+    const extra = r.ok && parseMarkedPath(r.out);
+    if (extra) searchPath = refindPath(process.env.PATH, extra, SANDBOX);
+    else {
+      const why = r.ok ? `输出里没有 ${PATH_MARK}` : r.timedOut ? '5 秒超时' : 'zsh 执行失败';
+      console.log(`path ${new Date().toISOString()} 重开前没问出 PATH（${why}），用服务原有的 PATH 重新找 claude`);
+    }
+  }
+  return findClaude({ refresh: true, searchPath });
 }
 // --name 认不认（11/24 返修 S2）：--name 不是硬依赖。第一次要用时跑一次 `<claude> --help`（实测 0.2 秒，最多等 5 秒），看帮助里有没有 --name；按 claude 的路径缓存，
 // 自动更新换了位置（claudeBin 变了）就重问一次。没有 --name → 不传，走原来的老路（新开只带任务原文，接回只带 --resume <sid>），名字照旧由 Claude Code 自己起。
@@ -3192,12 +4178,41 @@ async function claudeHasName() {
   return has;
 }
 
-const BORDER = /^[\s─━═│┃╭╮╰╯┌┐└┘▔▁]+$/;
-function parseDialog(text) {
+const BORDER = /^[\s─━═│┃╭╮╰╯┌┐└┘▔▁╌]+$/;   // ╌：2.1.332 权限框里命令块上下的虚线
+// 选择框底下的提示行：老的写「Enter to confirm / select」；2.1.332 的权限框只写「Esc to cancel · Tab to amend · …」（12/5 真屏 test/perm-real-subagent-bash-20261205.txt）。
+// Esc 那种只认行首、后面跟「·」或到行尾：用量上限的「Continuing shortly · Esc to cancel」、正文里的「Esc to cancel.」都不算
+// 2.1.354 又换了写法（12/22 真屏 test/perm-real-354-20261222.txt）：「tab to amend · ctrl+x r to report unwanted prompt · esc to cancel」，Esc 挪到最后，窄窗口里会折行。
+// 所以再认两种：行首就是「tab to amend ·」；整行都是「某键 to 做什么 ·」、最后是 esc to cancel（「Continuing shortly · Esc to cancel」没有 to，照旧不算）
+// 按「·」拆开一段一段看，不写成一条大正则：一行里 to 多了会来回试，288 个字就卡主线程 300 毫秒（12/22 Codex 审出来的）
+function dialogHint(l) {
+  if (/enter\s+(to\s+)?(confirm|select)|^\s*tab to amend\s*·/i.test(l)) return true;
+  if (!/esc to cancel/i.test(l)) return false;
+  const seg = l.split('·').map((x) => x.trim()), e = seg.findIndex((x) => /^esc to cancel$/i.test(x));
+  return e >= 0 && seg.slice(0, e).every((x) => { const w = x.split(/\s+/), t = w.findIndex((y) => y.toLowerCase() === 'to'); return t >= 1 && t <= 4 && w.length > t + 1; });
+}
+// 权限框点一下就会真跑一条命令，多两道。怎么认：框里有 tab to amend / Do you want to / 倒数那句之一（窄窗口里提示行会折行，不能只看那一行）；Codex 的「Press enter to confirm」不算
+//   PERM_TOP：框的上沿是顶格的一整条 ─（命令里的字都缩进一格，不会混）。看不见上沿 = 命令没显示全，不给按钮，去终端看全了再定；看得见就把整个框都放进 question，不只截 10 行
+//   PERM_LEFT：2 分钟没人点它自己拒绝的倒数。秒数不进 question（要拿它核是不是同一个框）；只剩 3 秒以内就不按了，回车会落到框没了以后的输入框里
+const PERM_SIGN = /tab\s+to\s+amend|(?:^|\n)\s*do\s+you\s+want\s+to|automatically\s+block\s+this\s+request/i, PERM_TOP = /^─{20,}$/;
+// 真的倒数独占一段、下面紧跟着「Do you want to」；命令里自己写着同样的字，不满足这一条，不动它
+const PERM_LEFT = /automatically\s+block\s+this\s+request\s+in\s+(\d+):(\d\d)(?=,\s+to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session\s*\n\s*Do\s+you\s+want\s+to)/;
+const dropTimer = (x) => x.replace(new RegExp(PERM_LEFT, 'g'), (m) => m.replace(/\s+in\s+\d+:\d\d$/, ''));
+// 核对用：一个字、一个空格、一处换行都不放过（echo "a b" 和 echo "a  b" 不是一条命令）。窗口宽窄变了会重新折行，那就对不上，等卡片换成新的再点一次，不猜。
+// 只有倒数那一段不算：框上按过任何一个键它就取消倒数、整段消失（12/22 真屏 test/perm-real-354-{fresh,down}-*.txt），点 No 要先按一下「下」
+const PERM_TIMER = /(?:^|\n)\s*⚠\s+Claude\s+Code\s+will\s+automatically\s+block\s+this\s+request(?:\s+in\s+\d+:\d\d)?,\s+to\s+avoid\s+holding\s+up\s+an\s+unattended\s+session(?=\n\s*Do\s+you\s+want\s+to)/;
+const dialogKey = (q) => String(q || '').replace(PERM_TIMER, '').replace(/\n\s*(?=Do\s+you\s+want\s+to[^\n]*(?:\n[^\n]+)*$)/i, '\n');   // 倒数那段消失，最后一句前面的空行数会变，只有这一处空行不算（问句自己可能折成几行）
+// any：只问「屏幕上有没有框」（往窗口里打字、转发之前核）。认得出但不敢给按钮的（命令没显示全、计划批准）也要算有：当成没有，粘进去的那一下回车就替他批准了
+function parseDialog(text, any) {
   const lines = String(text || '').split('\n').map((l) => l.replace(/\s+$/, ''));
+  if (any === true) {
+    const k = lines.findLastIndex((l) => /^\s*[❯›]/.test(l)), e = k < 0 || (k > 0 && /^─{20,}/.test(lines[k - 1])) ? -1 : lines.findIndex((l, i) => i > k && /\besc to cancel\b/i.test(l));
+    if (e > 0 && !lines.slice(k, e).some((l) => PERM_TOP.test(l)) && lines.slice(e + 1).filter((l) => l.trim()).length <= 2) return { question: '', options: [], cursor: 0 };   // 真框是屏幕的最后一块；对话里引用的框下面还有输入框，不算
+  }
   let hint = -1;
-  for (let i = lines.length - 1; i >= 0; i--) if (/enter\s+(to\s+)?(confirm|select)/i.test(lines[i])) { hint = i; break; }
+  for (let i = lines.length - 1; i >= 0; i--) if (dialogHint(lines[i])) { hint = i; break; }
   if (hint < 0) return null;
+  const below = lines.slice(hint + 1).filter((l) => l.trim());
+  if (below.some((l) => /^\s*[❯›]/.test(l))) return null;   // 下面还有光标：这是对话里引用的框，真正在等的是下面那个（认不出的计划批准框、或者输入框）
   let ci = -1;
   for (let i = hint - 1; i >= Math.max(0, hint - 14); i--) if (/[❯›]/.test(lines[i])) { ci = i; break; }   // ❯ 是 Claude Code 的光标，› 是 Codex 的
   if (ci < 0) return null;
@@ -3210,8 +4225,20 @@ function parseDialog(text) {
   const options = [];
   for (let i = a; i <= b; i++) options.push(strip(lines[i]).trim());
   if (options.length < 2 || options.length > 8) return null;
-  const question = lines.slice(Math.max(0, a - 10), a).filter((l) => l.trim() && !BORDER.test(l)).map((l) => l.trim()).join('\n');
-  return { question, options, cursor: ci - a };
+  const enterHint = /enter\s+(to\s+)?(confirm|select)/i.test(lines[hint]);
+  if (!enterHint && lines.slice(ci + 1).some((l) => /\bto (navigate|toggle|submit)\s*(·|$)/i.test(l))) return null;   // 提问框（窄窗口里折了行，那行可能和选项对齐、被当成一个选项）：归 parseAskScreen 管，不许漏到「挪光标 + 回车」
+  let from = a - 1; while (from >= 0 && !/^[─▔]{20,}$/.test(lines[from])) from--;
+  if (from < 0) from = Math.max(0, a - 10);                 // 只看这个框自己（从最近一条顶格的上沿起），上文里的话不算：额度上限框的「What do you want to do?」、对话里提到的都不是权限框
+  const perm = !/press\s+enter/i.test(lines[hint]) && !/^▔/.test(lines[from]) && PERM_SIGN.test(lines.slice(from).join('\n'));   // Claude 老版的「Enter to confirm」也算；「Press enter to confirm」是 Codex 的，它的框上面有走着的秒数，不核；权限框的上沿是 ─，▔ 的是菜单、额度上限框
+  if (perm && below.length > 2) return null;                // 真框是屏幕的最后一块
+  if (!enterHint && !perm) return null;                    // 不是「enter to …」、又认不出是权限框（计划批准、折了行的提问框）：不给一点就按的按钮，去终端看全了再定
+  let top = Math.max(0, a - 10);
+  if (perm) { top = a - 1; while (top >= 0 && !PERM_TOP.test(lines[top])) top--; if (top < 0) return any === true ? { question: '', options, cursor: ci - a } : null; }
+  const body = lines.slice(top, a).filter((l) => (perm ? !l || /^\s/.test(l) || !BORDER.test(l) : l.trim() && !BORDER.test(l)));   // 权限框里的空行、命令自己写的横线都留着（少一个空行就可能是另一条命令），只去掉顶格的框线
+  const question = perm ? dropTimer(body.map((l) => l.replace(/^ /, '')).join('\n') + '\n').replace(/^\n+/, '').trimEnd() : body.map((l) => l.trim()).join('\n');   // 权限框只去掉框自己缩进的那一格：命令里的空格都留着
+  const d = { question, options, cursor: ci - a, ...(perm ? { perm: true } : {}) }, left = perm && body.join('\n').match(PERM_LEFT);
+  if (left) Object.defineProperty(d, 'left', { value: Number(left[1]) * 60 + Number(left[2]) });   // 只取这个框里的倒数；不可枚举：不跟着发到卡片上，不然每秒重画
+  return d;
 }
 // Droid 的选择框：光标是行首的「>」，选项写成「N. 文字」（parseDialog 只认 ❯ / ›），框线「│」在行首。先照 Claude / Codex 的认，认不出再按这个认
 const DROID_OPT = /^\s*(>)?\s*(\d+)\.\s+(\S.*)$/;
@@ -3233,18 +4260,153 @@ function parseDroidDialog(text) {
   const question = lines.slice(Math.max(0, a - 10), a).filter((l) => l.trim() && !BORDER.test(l)).map((l) => l.trim()).join('\n');
   return { question, options, cursor: ci - a };
 }
-async function answerDialog(name, idx, text, parse = parseDialog) {
-  for (let i = 0; i < 12; i++) {
+// dq：点的人看到的那个框的原文（dialog.question）。权限框的选项永远是 Yes / No，只核选项的字，会把晚到的一下 Yes 批给后来弹出的另一条命令（12/22 总管问出来的）
+async function answerDialog(name, idx, text, parse = parseDialog, guard = false, dq, noDq = '') {   // guard：askSession(name)，由 answerRoute 给；noDq：没带原文时回的话
+  if (dq !== undefined && dq.length > 20000) return { ok: false, error: '选择框的内容变了，再看一眼再选', why: 'changed' };   // 一屏到不了这么长；核对的正则遇到几万个换行会卡住主线程
+  // 同一个窗口正在处理一次点选：第二下不排队。排着的那一下会在屏幕还没重画时照旧框再按一次回车，批掉紧跟着弹出、谁都没看过的下一条命令（12/23 小车审稿审出来的）
+  if (askBusy.has(name)) return { ok: false, error: ASK_WHY.busy, why: 'busy' };   // dialog
+  askBusy.add(name);   // dialog
+  try {
+    return await paneLock(name, async () => {   // dialog
+    const md = await paneModeWhy(name); if (md) return md;   // dialog
+  let was = -1, waits = 0;                                  // was：上一次按方向键之前光标在哪
+  for (let i = 0; i < 60; i++) {
     const cap = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
     if (!cap.ok) return { ok: false, error: '这个会话已经不在了' };
+    if (guard && parseAskScreen(cap.out)) return { ok: false, error: ASK_WHY.changed, why: 'changed' };   // 排队等锁这会儿屏幕换成了 AskUserQuestion：老路径不核问题，不按（12/1 第二次复审 B）
     const d = parse(cap.out);
-    if (!d || d.options[idx] !== text) return { ok: false, error: '选择框的内容变了，再看一眼再选' };
-    if (d.cursor === idx) { const r = await tmuxFor(name, ['send-keys', '-t', name, 'Enter']); return { ok: r.ok, error: r.err }; }
+    if (!d) return { ok: false, error: '屏幕上已经没有选择框了（也许刚在终端里选过），刷新看看', why: 'gone' };   // why：手机据它显示本地化的话（和 answerAsk 一套码）
+    if (d.options[idx] !== text) return { ok: false, error: '选择框的内容变了，再看一眼再选', why: 'changed' };
+    // 只核权限框：Codex / Droid / Antigravity 的框上面带着会走的秒数，一核就永远对不上，照老样子
+    // 权限框的核对都在锁里、用按键前这一次读到的屏幕：锁外先看一眼不算数，等锁的时候框会换（12/22 Codex 审出来的）
+    if (d.perm && dq === undefined) return { ok: false, error: noDq || '这个页面是旧的，刷新一下再选', why: 'changed' };   // 没带「看到的是哪个框」，就不知道他点的是哪一条命令
+    if (d.perm && dialogKey(d.question) !== dialogKey(dq)) return { ok: false, error: '已经换成另一个选择框了，看清楚这一个再选', why: 'changed' };
+    const st = d.perm && askStuck.get(name);
+    if (st && st.key === dialogKey(d.question) && Date.now() < st.until) return { ok: false, error: ASK_WHY.stuck, why: 'stuck' };   // 上一下的回车已经发出去、终端还没反应：再按会落到紧跟着弹出的下一个框上
+    const p = d.perm && permSeen.get(name);
+    if (p && p.key === dialogKey(d.question) && p.swapped && Date.now() - p.since < 1500) return { ok: false, error: '刚换上另一个选择框，看清楚这一个再点一次', why: 'changed' };   // 手指正往下按、卡片刚好换掉
+    if (!d.perm && dq !== undefined && claudePane(name) && PERM_SIGN.test(dq) && dialogKey(dq) !== dialogKey(d.question)) return { ok: false, error: '已经换成另一个选择框了，看清楚这一个再选', why: 'changed' };   // 看着权限框点的，屏幕上已经是别的框
+    if (d.left !== undefined && d.left <= 3) return { ok: false, error: '这个框马上要自动拒绝了，来不及按', why: 'gone' };
+    if (d.cursor === idx) {
+      const hold = () => { if (d.perm) askStuck.set(name, { key: dialogKey(d.question), until: Date.now() + 15000 }); };
+      const r = await tmuxFor(name, ['send-keys', '-t', name, 'Enter']);
+      if (!r.ok) { hold(); return { ok: false, error: r.err }; }   // 报失败不等于没发出去（超时那种多半已经发了）
+      let blind = 0;
+      for (let k = 0; k < 20; k++) {                     // 等这个框没了或换成别的才放锁，最多读 20 次屏（平时约 3 秒，机器忙时更久）：不等的话，紧跟着进来的一下读到的还是旧框
+        await sleep(150);
+        const c = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
+        if (!c.ok) { if (++blind > 2) break; continue; }   // 读不到不等于框没了；累计 3 次读不到就收手，不占着锁
+        const n = parse(c.out);
+        if (!n || dialogKey(n.question) !== dialogKey(d.question)) return { ok: true };
+      }
+      hold();
+      return d.perm ? { ok: false, error: ASK_WHY.stuck, why: 'stuck' } : { ok: true };   // 别的框（信任文件夹、Codex / Droid）照老样子：键发出去就算按上
+    }
+    // 一次只按一下，看见光标动了才按下一下：终端慢的时候补按，光标会绕回去，点 No 落到 Yes（12/22 真终端：在第一项按「上」会跳到最后一项）
+    if (d.cursor === was) { if (++waits > 12) break; await sleep(150); continue; }
+    was = d.cursor; waits = 0;
     await tmuxFor(name, ['send-keys', '-t', name, d.cursor < idx ? 'Down' : 'Up']);
     await sleep(250);
   }
   return { ok: false, error: '光标没挪到那一项，请点「终端」手动选' };
+    });
+  } finally { askBusy.delete(name); }   // dialog
 }
+// AskUserQuestion 的选择框：手机点一项，按那一项的数字键（实测 2.1.332 按 2 一步就选中第 2 项，不用挪光标）。
+// 按之前拿屏幕核一遍：此刻第 idx+1 行正好是手机点的那一项才按（askPick）；按完等选择框消失才算选上。
+// 只管单问题、单选：手机据 ask.questions 的长度和 multi 决定给不给按钮，多问题和多选去终端里答。
+const ASK_WHY = {
+  gone: '屏幕上已经没有选择框了（也许刚在终端里选过），刷新看看', changed: '选择框的内容变了，再看一眼再选',
+  range: '这一项要到终端里选（手机只能选前 9 项）', own: '这一项要到终端里选',
+  several: '这是一次问了好几个问题的表单，要到终端里答', multi: '这题可以多选，要到终端里选',
+  busy: '上一次点选还没处理完，等一下', stuck: '按了键，选择框还在，请到终端里看一眼',
+  mode: '那个终端正往上翻着看（复制模式），按键会被吃掉：到终端里按 q 退出再选',
+};
+// 按键之前（在 paneLock 里）核窗格是不是在复制模式：那时数字会当成重复次数、回车拿去复制，选择框收不到（12/1 第二次审查 3；和 sendTo 转发那条同一个 list-panes 查法）。读不出也不按
+async function paneModeWhy(name) {
+  const pg = await tmuxFor(name, ['list-panes', '-s', '-t', name, '-F', 'P #{pane_in_mode}']);
+  if (!pg.ok) return { ok: false, error: '这个会话已经不在了', why: 'gone' };
+  const rows = pg.out.split('\n').map((l) => l.trim()).filter(Boolean);
+  if (!rows.length || rows.some((l) => l !== 'P 0')) return { ok: false, error: ASK_WHY.mode, why: 'mode' };
+  return null;
+}
+const askBusy = new Set();                              // 正在按键的会话名：同一个会话同一时刻只处理一次点选（手机和 Mac 同时点、连点两下，第二个数字会落进输入框）
+const askStuck = new Map();                             // 权限框和选择题：按过键、框一直没动的会话名 → { 哪个框, 到什么时候才许再按 }。卡得比这还久仍有缝，只能更窄
+async function answerAsk(name, idx, text, q) {
+  if (askBusy.has(name)) return { ok: false, error: ASK_WHY.busy, why: 'busy' };
+  askBusy.add(name);
+  try {
+    return await paneLock(name, async () => {   // ask
+    const md = await paneModeWhy(name); if (md) return md;   // ask
+    const cap = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
+    if (!cap.ok) return { ok: false, error: '这个会话已经不在了', why: 'gone' };
+    const p = askPick(cap.out, idx, text, q);
+    if (!p.ok) return { ok: false, error: ASK_WHY[p.why] || ASK_WHY.changed, why: p.why };   // why 是稳定的码，手机据它显示本地化的话；error 是给 Mac 界面看的中文
+    const key = askBoxKey(parseAskScreen(cap.out)), st = askStuck.get(name);
+    if (st && askBoxSame(st.key, key) && Date.now() < st.until) return { ok: false, error: ASK_WHY.stuck, why: 'stuck' };   // 上一下的数字已经发出去、终端还没反应：再按会落到下一题上（12/23，和权限框同一个洞）
+    const seen = askSeen.get(name);
+    if (seen && seen.swapped && Date.now() - seen.since < 1500) return { ok: false, error: '刚换上另一道题，看清楚这一道再点一次', why: 'changed' };   // 手指正往下按、卡片刚好换掉（和权限框同一个数）
+    const hold = () => askStuck.set(name, { key, until: Date.now() + 15000 });
+    const r = await tmuxFor(name, ['send-keys', '-t', name, p.key]);
+    if (!r.ok) { hold(); return { ok: false, error: r.err }; }   // 报失败不等于没发出去
+    let blind = 0;
+    for (let i = 0; i < 10; i++) {                       // 选上了选择框就没了、或换成下一题：最多等 3 秒再看一眼
+      await sleep(300);
+      const c = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
+      if (!c.ok) { if (++blind > 2) { hold(); return { ok: false, error: '这个会话已经不在了', why: 'gone' }; } continue; }   // 一次读不到不等于窗口没了；累计 3 次才收手
+      const n = parseAskScreen(c.out);
+      if (!n || !askBoxSame(askBoxKey(n), key)) return { ok: true };
+    }
+    hold();
+    return { ok: false, error: ASK_WHY.stuck, why: 'stuck' };
+    });
+  } finally { askBusy.delete(name); }
+}
+// /api/answer 分路（12/1 从 handle 里挪出来，好单独测）
+// 屏幕上是 AskUserQuestion 的框（parseAskScreen 读得出）就一律走核对问题的 answerAsk，没带 q 的它会拒（changed）：
+// 以前「字正好对上 parseDialog 读出的那一项」就走老路径，而 parseDialog 会把相邻两项没说明的 AskUserQuestion 读成半张框，老路径不核问题（12/1 第二次审查 2）。
+// 带了 q 的也只走 answerAsk。其余（权限框、信任框、Codex / Droid）照老路径。
+async function answerRoute(name, body, rem) {   // rem：从配过对的手机来的（带 dev）
+  const idx = Number(body.option), text = String(body.text || ''), parse = Object.hasOwn(droids, name) ? parseDroidDialog : parseDialog;
+  const cap = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
+  const guard = askSession(name);
+  const ask = body.q !== undefined || (guard && cap.ok && !!parseAskScreen(cap.out));
+  if (ask) return answerAsk(name, idx, text, String(body.q || ''));
+  // 老版手机 App 不带 dq：手机此刻手里有哪个框，说明不了路上那一下是冲着哪个框点的，所以权限框一律不收（12/22 定的窄版），等 App 带上 dq 再放开
+  return answerDialog(name, idx, text, parse, guard, body.dq === undefined ? undefined : String(body.dq), rem && rem.dev ? '手机 App 还不能点这种权限框，请到电脑上的总控台点' : '');
+}
+// 每个窗口最近发到卡片上的权限框：{ key, since, swapped }。只在换成另一条命令时动；框没了也留着（好知道下一个是换上来的），一小时没动的清掉
+const permSeen = new Map();
+function notePerm(name, dialog, now = Date.now()) {
+  if (!dialog || !dialog.perm) return;
+  for (const [k, v] of permSeen) if (now - v.at > 3600e3) permSeen.delete(k);
+  const p = permSeen.get(name), key = dialogKey(dialog.question);
+  if (p && p.key === key) { p.at = now; return; }
+  permSeen.set(name, { key, since: now, at: now, swapped: !!p });
+}
+// 每个窗口最近画到卡片上的单选题，规矩和 permSeen 一样：换成另一道才动。题目按去掉标点空白的字比，记录后来补写同一道不算换
+const askSeen = new Map();
+function noteAsk(s, now = Date.now()) {
+  const q = s.status === 'waiting' && !s.dialog && s.ask && s.ask.kind === 'ask' && s.ask.questions.length === 1 ? s.ask.questions[0] : null;
+  if (!q) return;
+  for (const [k, v] of askSeen) if (now - v.at > 3600e3) askSeen.delete(k);
+  const p = askSeen.get(s.tmux), key = askBoxKey({ question: q.q, options: q.options.map((label) => ({ label: String(label) })) });
+  if (p && p.key === key) { p.at = now; return; }
+  askSeen.set(s.tmux, { key, since: now, at: now, swapped: !!p });
+}
+// 这个窗口的屏幕要不要按 AskUserQuestion 认（分路、answerDialog 锁里、refreshWaitScreens、pendingLaunches 共用，12/1 第二次复审 A / C）：
+// 只认 Claude 的窗口（Codex / Droid / Antigravity 的选择框照老路径），而且它此刻挂着的不是计划批准（ExitPlanMode）。
+// 12/1 在 Claude Code 2.1.332 上抓的计划批准真屏（test/ask-real-plan-20261201.txt）没有「Enter to …」提示行，两个解析器都读不出；这道门防的是以后版本加上提示行。
+function claudePane(name) {
+  if (Object.hasOwn(droids, name) || Object.hasOwn(agys, name) || Object.hasOwn(agents, name)) return false;
+  const s = sessions.find((x) => x.tmux === name);
+  return !(s && s.provider && s.provider !== 'claude');
+}
+function askSession(name) {
+  const s = sessions.find((x) => x.tmux === name);
+  return claudePane(name) && !(s && s.ask && s.ask.kind === 'plan');
+}
+function askScreenOn(name, out) { return askSession(name) && !!parseAskScreen(out); }
 const waitScreens = new Map();   // tmux 会话名 → 弹框时屏幕上的字
 async function refreshWaitScreens() {
   const names = new Set();
@@ -3252,12 +4414,38 @@ async function refreshWaitScreens() {
     if (s.channel !== 'tmux' || (s.status !== 'waiting' && s.provider !== 'codex' && s.provider !== 'droid' && s.provider !== 'antigravity')) continue;   // Codex / Droid / Antigravity 的选择框不进记录，只能看屏幕
     const cap = await tmuxFor(s.tmux, ['capture-pane', '-p', '-t', s.tmux]);
     if (!cap.ok) continue;
-    const dialog = s.provider === 'droid' ? parseDroidDialog(cap.out) : parseDialog(cap.out);
+    cap.out = dropTimer(cap.out);   // 2.1.354 的权限框每秒倒数（2 分钟没人点就自动拒）：秒数抹掉，不然卡片跟着每 4 秒重画，正要点的按钮会被换掉
+    // AskUserQuestion 的框 parseDialog 可能只读出半张（相邻两项没有说明行时，光标那几行同列），按钮会走不核对问题的老路径（12/1 审查 1）：认得出是它，就不给 dialog，界面用 ask 的按钮
+    const dialog = s.provider === 'droid' ? parseDroidDialog(cap.out) : askScreenOn(s.tmux, cap.out) ? null : parseDialog(cap.out);   // 和 answerRoute 同一个判法：s.ask 还没跟上（null）的那一拍也不画半张框（12/1 第二次复审 C）
     if ((s.provider === 'codex' || s.provider === 'droid' || (s.provider === 'antigravity' && s.status !== 'waiting')) && !dialog) continue;   // agy 的 tap 报了「等你点允许」：认不出选择框也留屏幕
+    notePerm(s.tmux, dialog);
     names.add(s.tmux);
     waitScreens.set(s.tmux, { screen: screenLines(cap.out, 14), dialog });
   }
   for (const k of [...waitScreens.keys()]) if (!names.has(k)) waitScreens.delete(k);
+}
+// 选择题弹着、记录里还没有题目：从屏幕上读（12/23，为什么见 suggest.mjs 的 askOnScreen）。只补选择题，权限框不走这里。
+// at = 这个框弹出来的时刻（登记里的 statusAt），换了一次「等你选」就作废，不会把上一题的按钮画到下一题上。shown = 卡片已经照屏幕画过
+const waitAsks = new Map();      // tmux 会话名 → { sid, at, ask: { q, options }, shown }
+async function refreshWaitAsks() {
+  const names = new Set();
+  for (const s of sessions) {
+    if (s.channel !== 'tmux' || s.status !== 'waiting' || s.provider !== 'claude' || !askSession(s.tmux)) continue;
+    const at = s.statusAt, read = async () => { const c = await tmuxFor(s.tmux, ['capture-pane', '-p', '-t', s.tmux]); return c.ok ? askOnScreen(c.out) : null; };
+    const same = (a, b) => !!a && !!b && a.q === b.q && a.options.join('\n') === b.options.join('\n');
+    const old = waitAsks.get(s.tmux), was = old && old.sid === s.sid && old.at === at ? old : null;
+    const ask = await read(); if (!ask) continue;
+    if (!was || !same(was.ask, ask)) { await sleep(150); if (!same(ask, await read())) continue; }   // 新读到的题隔一会儿再读一遍：正画到一半的屏幕不算数
+    names.add(s.tmux); waitAsks.set(s.tmux, was && same(was.ask, ask) ? was : { sid: s.sid, at, ask, shown: false });
+  }
+  for (const k of [...waitAsks.keys()]) if (!names.has(k)) waitAsks.delete(k);
+}
+// 记录里有题目就用记录里的；没有才用屏幕上的。已经照屏幕画出去的，记录后来补上同一道题也不换字：正要点的按钮不能在手指底下变
+function screenAsk(s) {
+  const w = waitAsks.get(s.tmux);
+  if (!w || s.provider !== 'claude' || s.status !== 'waiting' || w.sid !== s.sid || w.at !== s.statusAt || s.dialog) return;
+  if (s.ask && !(w.shown && askSame(w.ask, s.ask))) return;
+  w.shown = true; s.ask = { kind: 'ask', questions: [{ q: w.ask.q, options: w.ask.options, multi: false }] };
 }
 // ───────────── 输入框上的「预判」：灰字建议 + 下一步 1/2/3 ─────────────
 // Khalil 11/13 16:10：原生 Claude Code 的输入框里有灰字（Tab 收下），next-steps 插件在输入框上方给「1 / 2 / 3」，总控台卡片的输入框也要有。
@@ -3311,6 +4499,15 @@ function autoConf() {            // 现在的 autoContinue。读不了、不是�
   if (autoDesc(v) !== autoDesc(was) || v.skip !== was.skip) console.log(`config ${new Date().toISOString()} autoContinue ${autoDesc(was)} → ${autoDesc(v)}${why ? '（' + why + '）' : ''}`);
   return v;
 }
+let resumeCfg = { at: 0, on: false };
+function resumeConf() {
+  const now = Date.now();
+  if (now >= resumeCfg.at && now - resumeCfg.at < 10000) return resumeCfg.on;
+  let on = false;
+  if (CONFIG_OK) try { on = resumeOn(JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'))); } catch {}
+  resumeCfg = { at: now, on };
+  return on;
+}
 const autoOn = () => autoConf().on && (!SANDBOX || !!process.env.CCBOARD_AUTO_JUDGE);
 const autoSeen = new Map();       // sid → { at, ghost, since }：这一次交付的这句建议从什么时候起没变过
 const autoJudged = new Map();     // sid → { at, ghost, v: 'pending' | { verdict, ask, why, hard? } | null（判不出来） }
@@ -3329,6 +4526,11 @@ function watchAuto() {
   const now = Date.now(), chief = chiefNow().sid, skip = autoSkip(), cf = autoConf();
   for (const s0 of sessions) {
     const s = withSuggest(s0), at = String(s.resultAt), run0 = autoRuns.get(s.sid);
+    if (rebootQuiet(s.sid)) {
+      if (!autoSeen.has(s.sid)) { autoLog(s, 'skip reboot'); autoSeen.set(s.sid, { at, ghost: '', since: now, reboot: true }); }
+      continue;
+    }
+    if (autoSeen.get(s.sid)?.reboot) { autoSeen.delete(s.sid); autoLog(s, 'resume reboot'); }
     if (run0 && s.prompt && !isAutoPrompt(s.prompt) && String(s.promptAt) !== run0.said) autoRuns.delete(s.sid);   // 他自己说了一句（最近那句话换了、不是我们发的）：重新数。不比时钟：对话记录里的时间和服务的钟不一定对得上
     const ghost = (s.suggest && s.suggest.ghost) || '';
     const b = autoBlock(s, { now, fresh: AUTO_FRESH_MS, maxRun: cf.maxRun, runs: (autoRuns.get(s.sid) || {}).n || 0, canceled: autoCanceled.get(s.sid), skip, chief });
@@ -3386,6 +4588,7 @@ async function fireAuto(s, a, byHand) {
     const cap = await tmux(['capture-pane', '-e', '-p', '-t', s.tmux]);          // 到点再读一遍屏幕：灰字还是那一句（他在终端里打了字，灰字就没了）
     const g = cap.ok ? parseSuggest(cap.out) : null;
     if (!g || g.ghost !== a.ghost) { autoLog(s, 'skip 屏幕上的建议变了'); return; }
+    if (rebootQuiet(s.sid)) { autoLog(s, 'skip reboot'); return; }
     if (!autoOn()) { autoLog(s, 'skip 自动续跑关了'); return; }                  // 读屏幕的这一下里 config 被改成关了
     if (READONLY) { autoCanceled.set(s.sid, a.at); autoLog(s, 'dry ' + a.ghost.slice(0, 80)); return; }
     const p = autoRuns.get(s.sid); autoRuns.set(s.sid, { n: (p ? p.n : 0) + 1, at: Date.now(), said: String(s.promptAt) });   // 先记一轮再发：sendTo 要等送达确认（最多约 10 秒），这期间下一次交付来了也不会多发一轮
@@ -3419,15 +4622,13 @@ function withAuto(o) {           // 给界面：在倒数（armed：text 是真�
 const launches = new Map();   // tmux 会话名 → {at, prompt, cwd}
 let codexBin = null;
 async function findCodex() {
-  const r = await run('/bin/zsh', ['-lc', 'command -v codex']);
-  const p = r.out.split('\n').map((x) => x.trim()).filter((x) => x.startsWith('/')).pop();
-  codexBin = p && fs.existsSync(p) ? p : null;
+  const opts = await binOptions('codex');
+  codexBin = recordBin(opts, pickBin('codex', opts));
 }
 let droidBin = null;
-async function findDroid() {                              // 和 codex 一样按登录 shell 找
-  const r = await run('/bin/zsh', ['-lc', 'command -v droid']);
-  const p = r.out.split('\n').map((x) => x.trim()).filter((x) => x.startsWith('/')).pop();
-  droidBin = p && fs.existsSync(p) ? p : null;
+async function findDroid() {
+  const opts = await binOptions('droid');
+  droidBin = recordBin(opts, pickBin('droid', opts));
   console.log(`droid ${new Date().toISOString()} bin ${droidBin || '没找到'}`);
   if (droidBin) await findDroidModels();
 }
@@ -3443,9 +4644,8 @@ let agyBin = null, agyModels = null;                    // agyModels：{ids, lab
 const AGY_MODELS_FILE = path.join(AGY_DIR, 'models.json'), AGY_MODELS_MS = 24 * 3600000;
 // 模型表一天最多问 agy 一次（agy models 是它自己的命令、不发对话；仍然少问）。只读预览只用存着的
 async function findAgy() {
-  const r = await run('/bin/zsh', ['-lc', 'command -v agy']);
-  const p = r.out.split('\n').map((x) => x.trim()).filter((x) => x.startsWith('/')).pop();
-  agyBin = p && fs.existsSync(p) ? p : null;
+  const opts = await binOptions('agy');
+  agyBin = recordBin(opts, pickBin('agy', opts));
   try { const j = JSON.parse(fs.readFileSync(AGY_MODELS_FILE, 'utf8')); if (j && Array.isArray(j.ids) && j.ids.length) agyModels = j; } catch {}
   if (agyBin && !READONLY && (!agyModels || Date.now() - (agyModels.at || 0) > AGY_MODELS_MS)) {
     const m = await run(agyBin, ['models'], { timeout: 20000, env: TMUX_ENV, input: '' });
@@ -3455,10 +4655,36 @@ async function findAgy() {
   console.log(`agy ${new Date().toISOString()} bin ${agyBin || '没找到'} models ${agyModels ? agyModels.ids.length : '没取到'}`);
 }
 // 账号表和「当前登录的是谁」放在内存里，每 30 秒刷新一次：providers() 每次轮询都要调，不能每次都读钥匙串和 170 KB 的 ~/.claude.json
-let acctList = [], loginNow = null, acctLoaded = false, acctFirst = null;   // acctLoaded：号表读完过一次（判官换号要等它，见 smallModelWaits）；acctFirst：启动时那一次读号表
-// 服务刚起、号表还没读完时开窗口 / 接回：先等这一次读完。不然登记了的号会被说成「没有这个账号」（/health 已经通了，号表还是空的；CI 上 restartB 之后马上 /api/new 红过）
-const acctWait = async () => { if (!acctLoaded && acctFirst) await acctFirst; };
-async function refreshAccounts() { acctList = await accountState(CONFIG.accounts, run); loginNow = acctList.length ? loginLabel(HOME) : null; acctLoaded = true; }
+let acctList = [], loginNow = null, acctLoaded = false, acctBusy = null;   // acctLoaded：号表读完过一次（判官换号、Auto 挑号要等它，见 smallModelWaits）
+function refreshAccounts() {
+  return acctBusy || (acctBusy = (async () => {
+    try { acctList = await accountState(CONFIG.accounts, run); loginNow = acctList.length ? loginLabel(HOME) : null; acctLoaded = true; } finally { acctBusy = null; }
+  })());
+}
+// Codex 的模型清单（12/15）：读 Codex 自己按账号拉下来的目录 ~/.codex/models_cache.json，取 visibility 是 "list" 的、按 priority 排。
+// 以前下拉里只放 config.toml 里的那一个 model（12/15 是 gpt-6.2-sol），Codex 出了 gpt-6.3-astra 也看不到。
+// 文件 600 KB 多、providers() 每次轮询都调，所以按 mtime 缓存；读不到、坏了就回空清单，由 providers() 退回 config.toml 那一个。
+let codexCat = { mtime: -1, models: [], labels: {} };
+function codexCatalog() {
+  let mt;
+  try { mt = fs.statSync(path.join(CODEX_HOME, 'models_cache.json')).mtimeMs; } catch { codexCat = { mtime: -1, models: [], labels: {} }; return codexCat; }
+  if (mt === codexCat.mtime) return codexCat;
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(CODEX_HOME, 'models_cache.json'), 'utf8'));
+    const ms = (Array.isArray(j.models) ? j.models : []).filter((m) => m && m.visibility === 'list' && typeof m.slug === 'string' && /^[A-Za-z0-9._-]{1,60}$/.test(m.slug))
+      .sort((a, b) => (Number.isFinite(a.priority) ? a.priority : 1e9) - (Number.isFinite(b.priority) ? b.priority : 1e9));
+    codexCat = { mtime: mt, models: ms.map((m) => m.slug), labels: Object.fromEntries(ms.map((m) => [m.slug, typeof m.display_name === 'string' && m.display_name.trim() ? m.display_name.trim().slice(0, 40) : m.slug])) };
+  } catch { codexCat = { mtime: mt, models: [], labels: {} }; }   // 记下坏文件的 mtime：它不变就不用每次轮询重读重解析
+  return codexCat;
+}
+// ~/.claude/settings.json 给卡片上下文百分比用（compactAt）：每次扫描每个会话都要，5 秒内不重读，文件没改不重新解析；读不到、解析不了 = null（卡片退回只写 token 数）
+let ccSet = { at: 0, mtime: -1, j: null };
+function claudeSettings() {
+  const now = Date.now(); if (now - ccSet.at < 5000) return ccSet.j; ccSet.at = now;
+  const f = path.join(HOME, '.claude/settings.json');
+  try { const m = fs.statSync(f).mtimeMs; if (m !== ccSet.mtime) { ccSet.mtime = m; ccSet.j = null; ccSet.j = JSON.parse(fs.readFileSync(f, 'utf8')); } } catch { ccSet.j = null; }
+  return ccSet.j;
+}
 function providers() {
   let cm = null, ce = null, xm = null, xe = null;
   try { const j = JSON.parse(fs.readFileSync(path.join(HOME, '.claude/settings.json'), 'utf8')); cm = j.model || null; ce = j.effortLevel || null; } catch {}
@@ -3467,12 +4693,14 @@ function providers() {
   const gem = geminiOn() ? GEMINI_MODELS : [];   // Gemini 模型放在 Claude Code 的模型列表里；geminiModels 告诉界面哪几个是 Gemini（分一组、不接强度、不接账号）
   return {
     claude: { label: 'Claude Code', ok: true, models: ['fable', 'opus', 'sonnet', 'haiku', ...gem], ...(gem.length ? { geminiModels: gem } : {}), efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultModel: cm, defaultEffort: ce,
-      accounts: acctList, login: acctList.length ? loginNow : null, defaultAccount: CONFIG.defaultAccount || null },
-    ...(CONFIG.codex ? { codex: { label: 'Codex', ok: !!codexBin, models: xm ? [xm] : [], efforts: ['low', 'medium', 'high', 'xhigh'], defaultModel: xm, defaultEffort: xe } } : {}),
+      accounts: acctList, login: acctList.length ? loginNow : null, defaultAccount: CONFIG.defaultAccount || null, ...(CONFIG.accountAuto ? { accountAuto: CONFIG.accountAuto.order } : {}) },   // accountAuto：界面把「默认」写成「Auto（按额度挑）」
+    ...(CONFIG.codex ? (() => { const cat = codexCatalog(), has = cat.models.length > 0;
+      return { codex: { label: 'Codex', ok: !!codexBin, models: has ? (xm && !cat.models.includes(xm) ? [xm, ...cat.models] : cat.models) : xm ? [xm] : [], ...(has ? { modelLabels: cat.labels } : {}),   // config 默认的那个不在清单里（被藏起来的老模型）也留在下拉里；界面认 modelLabels 当显示名
+        efforts: ['low', 'medium', 'high', 'xhigh'], defaultModel: xm, defaultEffort: xe } }; })() : {}),
     ...(CONFIG.droid ? { droid: { label: 'Droid', ok: !!droidBin, models: droidModels.models.map((m) => m.id), modelNames: Object.fromEntries(droidModels.models.map((m) => [m.id, m.name])),
       effortsByModel: Object.fromEntries(droidModels.models.map((m) => [m.id, m.efforts])), defaultEffortByModel: Object.fromEntries(droidModels.models.map((m) => [m.id, m.defaultEffort])),
       efforts: [], defaultModel: droidModels.defaultModel, defaultEffort: null, autos: ['low', 'medium'] } } : {}),   // 强度跟着模型走（effortsByModel）；auto 只认 low / medium
-    ...(CONFIG.antigravity ? { antigravity: { label: 'Antigravity', ok: !!agyBin, models: agyModels ? agyModels.ids : [], modelLabels: agyModels ? agyModels.labels : {}, efforts: [], defaultModel: null, defaultEffort: null } } : {}),   // 强度写在模型名里（…-high）；没有账号、Code Mode
+    ...(CONFIG.antigravity ? { antigravity: { label: 'Antigravity', ok: !!agyBin, models: agyModels ? agyModels.ids : [], modelLabels: agyModels ? agyModels.labels : {}, modelGroups: agyModels ? groupAgyModels(agyModels.ids, agyModels.labels) : [], efforts: [], defaultModel: null, defaultEffort: null } } : {}),   // 强度写在模型名里（…-high）；modelGroups 给界面按「先模型、再强度」拆开选；没有账号、Code Mode
   };
 }
 // ───────────── 在某一列列头开的新任务：记住它属于哪一列 ─────────────
@@ -3508,6 +4736,8 @@ function prunePins() {
 // 生命周期照 pins.json：开出来超过 1 分钟、连续三拍完整枚举不在、且跨过 PRUNE_MS 才删。
 const SPAWN_FILE = path.join(DATA, 'spawn.json');
 let spawns = {}; try { const j = JSON.parse(fs.readFileSync(SPAWN_FILE, 'utf8')); if (j && typeof j === 'object' && !Array.isArray(j)) spawns = j; } catch {}
+// spawn.json 有、但读坏了（不是「没有」）：只做旁路标志给闲窗口停放的影子看（谁开的谁认不全，整轮不判）。spawns 的取值、pruneSpawns / saveSpawns 照旧
+const spawnsBad = (() => { try { const j = JSON.parse(fs.readFileSync(SPAWN_FILE, 'utf8')); return !(j && typeof j === 'object' && !Array.isArray(j)); } catch (e) { return e.code !== 'ENOENT'; } })();
 function saveSpawns() { if (READONLY) return; const tmp = SPAWN_FILE + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(spawns, null, 1)); fs.renameSync(tmp, SPAWN_FILE); }
 // 与 pins 共用跨拍判定，各自保留计数。11/18 线上 5 条活窗口的记录被删，删除必须留下原因。
 function pruneSpawns() {
@@ -3548,6 +4778,90 @@ function restoreSpawns() {
     console.log(`spawn-restore ${new Date().toISOString()} ${p.name} ${row.prefix} server.log`);
   }
   if (dirty) { try { saveSpawns(); } catch {} }
+}
+function findAgyCidByPrefix(prefix) {
+  if (!prefix || prefix.length < 8) return null;
+  const hits = new Set();
+  for (const d of ['antigravity-cli', 'antigravity']) {
+    try { for (const e of fs.readdirSync(path.join(HOME, '.gemini', d, 'brain'))) if (e.startsWith(prefix) && SID_RE.test(e)) hits.add(e); } catch {}
+  }
+  return hits.size === 1 ? [...hits][0] : null;
+}
+function findDroidByPrefix(cwd, prefix) {
+  if (!prefix || prefix.length < 8) return null;
+  const hits = new Map();
+  for (const dir of droidDirs(cwd)) {
+    try {
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.endsWith('.jsonl') || !f.startsWith(prefix)) continue;
+        const sid = f.slice(0, -6);
+        if (SID_RE.test(sid) && !hits.has(sid)) hits.set(sid, path.join(dir, f));
+      }
+    } catch {}
+  }
+  if (hits.size !== 1) return null;
+  const [sid, file] = hits.entries().next().value;
+  return { sid, file };
+}
+// 登记丢了、Antigravity 也没有 tap 的活窗格：启动只按最后 4 MiB 的 server.log 补一次（同 restoreSpawns：等第一拍完整窗格与会话清单，
+// 名字和窗格开的时间对得上 2 分钟内才认）。登记删不删照旧只由 pruneWins 定
+let providersRestored = false;
+function restoreProviders() {
+  if (providersRestored || !sessionsScanned) return;
+  providersRestored = true;
+  if (!CONFIG.droid && !CONFIG.antigravity) return;
+  let fd, text;
+  try {
+    fd = fs.openSync(path.join(DATA, 'server.log'), 'r'); const size = fs.fstatSync(fd).size;
+    const start = Math.max(0, size - 4 * 1024 * 1024), buf = Buffer.alloc(size - start);
+    const n = fs.readSync(fd, buf, 0, buf.length, start); text = buf.subarray(0, n).toString('utf8');
+    if (start) text = text.slice(text.indexOf('\n') + 1);
+  } catch { text = ''; } finally { if (fd !== undefined) fs.closeSync(fd); }   // 没有日志也往下走：旧版接回的 Droid 窗格还能按起它的命令认
+  const latest = new Map();
+  for (const line of text.split('\n')) {
+    let m = /^agy (\S+Z) (ccb-[\w-]+) (?:new model=(\S+)(?: auto)?|resume ([\w-]{8}))$/.exec(line);
+    if (m) { const at = Date.parse(m[1]); if (Number.isFinite(at)) latest.set(m[2], { kind: 'antigravity', at, model: m[3] || null, cid8: m[4] || null }); continue; }
+    m = /^droid (\S+Z) (ccb-[\w-]+) (?:new auto=(\S+) model=(\S+) effort=(\S+)|resume ([\w-]{8}))$/.exec(line);
+    if (m) { const at = Date.parse(m[1]); if (Number.isFinite(at)) latest.set(m[2], { kind: 'droid', at, auto: m[3] || null, model: m[4] || null, effort: m[5] || null, sid8: m[6] || null }); }
+  }
+  const claudePanes = new Set(panePid.values()), val = (v) => (v && v !== '-' ? v : null), cands = [];
+  let agyDirty = false, droidDirty = false;
+  for (const p of panes) {
+    if (!orphanPane(p, claudePanes)) continue;
+    const row = latest.get(p.name);
+    if (!row || !(Math.abs(p.created - row.at) <= 120000)) {   // 同名窗口开过不止一次：只认窗格开的时间对得上的那一行
+      // 没有对得上的日志行（旧版接回 Droid 不写 resume 那一行）：按起它的命令里 --resume <会话号> 认，这个文件夹的 Droid 记录里要正好有这一份
+      const rs = CONFIG.droid ? resumeOf(p.cmd) : null, hit = rs ? findDroidByPrefix(p.cwd, rs) : null;
+      if (!hit || hit.sid !== rs || archivedClaim(p.name, hit.sid, null)) continue;
+      cands.push({ kind: 'droid', p, row: { kind: 'droid', at: p.created, auto: null, model: null, effort: null, src: 'start-command' }, sid: hit.sid, hit, act: p.act || 0 });
+      continue;
+    }
+    if (row.kind === 'antigravity' && CONFIG.antigravity) {
+      const tap = readAgyTap(p.name);
+      const cid = (tap && typeof tap.cid === 'string' && SID_RE.test(tap.cid) ? tap.cid : null) || findAgyCidByPrefix(row.cid8);
+      if (archivedClaim(p.name, cid, row.cid8)) continue;
+      cands.push({ kind: 'agy', p, row, sid: cid, tap, act: Math.max(p.act || 0, (tap && Number(tap.at)) || 0) });
+    } else if (row.kind === 'droid' && CONFIG.droid) {
+      const hit = findDroidByPrefix(p.cwd, row.sid8);
+      if (row.sid8 && !hit) continue;   // 接回的那份记录认不准（没有或不止一份）：不猜，留在「启动中」
+      if (archivedClaim(p.name, hit && hit.sid, row.sid8)) continue;
+      cands.push({ kind: 'droid', p, row, sid: hit ? hit.sid : null, hit, act: p.act || 0 });
+    }
+  }
+  claimNewest(cands, ({ kind, p, row, sid, tap, hit }) => {   // 同一段对话接回过几次、几个窗格都活着：只领回最新有动静的那个
+    if (kind === 'agy') {
+      agys[p.name] = { cwd: (tap && typeof tap.cwd === 'string' && tap.cwd) || p.cwd, at: row.at, prompt: '', cid: sid, file: null, model: (tap && typeof tap.model === 'string' && tap.model) || val(row.model), restored: 'server.log', ...(agyCmdAuto(p.cmd) ? { auto: true } : {}) };
+      ensureAgySettings(p.name); agyDirty = true;
+      console.log(`agy-restore ${new Date().toISOString()} ${p.name} ${String(sid || row.cid8 || '-').slice(0, 8)} server.log`);
+    } else {
+      const model = val(row.model), effort = val(row.effort);
+      droids[p.name] = { cwd: p.cwd, at: row.at, prompt: '', sid: hit ? hit.sid : null, file: hit ? hit.file : null, auto: val(row.auto), ...(model || effort ? { model, effort } : {}), restored: row.src || 'server.log' };
+      droidDirty = true;
+      console.log(`droid-restore ${new Date().toISOString()} ${p.name} ${String((hit && hit.sid) || '-').slice(0, 8)} ${row.src || 'server.log'}`);
+    }
+  });
+  if (agyDirty) { try { saveAgys(); } catch {} }
+  if (droidDirty) { try { saveDroids(); } catch {} }
 }
 const spawnedBy = (tm) => { const v = tm && Object.hasOwn(spawns, tm) ? spawns[tm] : null; return v && typeof v.by === 'string' && v.by ? v.by : null; };
 
@@ -3605,12 +4919,13 @@ function kwConf() {
 }
 async function watchKeepWarm() {
   const cf = kwConf();
-  if (!cf.on || kwFiring) return;
+  if (!cf.on || kwFiring || relayLock) return;   // 转发正在往某个窗口里打字：这一拍不打（1b 11/28，两边不同时往一个窗口里粘贴）
   const chief = chiefNow().sid, live = new Set(sessions.map((x) => x.sid));
   for (const m of [kwSent, kwWhy]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
   const skip = (sid, why) => { if (kwWhy.get(sid) !== why) { kwWhy.set(sid, why); kwLog(sid, 'skip ' + why); } };
   for (const s of sessions) {
     if (!((cf.chief && chief && s.sid === chief) || cf.sids.includes(s.sid))) continue;
+    if (rebootQuiet(s.sid)) { skip(s.sid, 'reboot'); continue; }
     const tr = tracks.get(s.sid); if (!tr) continue;
     const pre = keepWarmDue(s, tr.st, cf, { now: Date.now(), chief, box: true });   // 别的条件都过了才去读屏幕
     if (pre !== null) { skip(s.sid, pre); continue; }
@@ -3622,10 +4937,11 @@ async function watchKeepWarm() {
     const pg = await tmuxFor(s.tmux, ['list-panes', '-s', '-t', s.tmux, '-F', 'P #{pane_in_mode}', ';', 'list-clients', '-t', s.tmux, '-F', 'C #{client_activity}']);
     const near = pg.ok ? kwPaneGate(pg.out, Date.now() / 1000) : 'tmux-unknown';
     if (near !== null) { skip(s.sid, near); continue; }
-    scanSessions();                                // 读屏、查 tmux 这一会儿它可能被叫醒了：用最新的登记再过一遍
+    await scanSessions();                          // 读屏、查 tmux 这一会儿它可能被叫醒了：用最新的登记再过一遍
     const s2 = sessions.find((x) => x.sid === s.sid), again = s2 ? keepWarmDue(s2, tr.st, cf, { now: Date.now(), chief, box }) : 'gone';
     if (again !== null) { skip(s.sid, again); continue; }
     const n = (tr.st.kwN || 0) + 1;
+    if (relayLock) { skip(s.sid, 'relay'); return; }   // 上面几次 await 的时候转发开始送了：不记成打过，下一拍再看
     kwSent.set(s.sid, Date.now()); kwWhy.delete(s.sid);
     if (KW_RO || KW_SB) { kwLog(s.sid, `dry n=${n} ctx=${s.ctx} ${KW_RO || KW_SB}`); return; }   // 只读预览、试验服务只记不打（见上面 M3）
     kwFiring = true;
@@ -3637,6 +4953,175 @@ async function watchKeepWarm() {
   }
 }
 
+// ───────────── 窗口之间转发（relay.mjs）─────────────
+// 任何总控台窗口经 POST /api/relay { to, text } 给墙上另一个窗口发一段话。发件人按连过来的整条连接认（relaySender / relay.mjs 的 findSender），不信请求里自己报的。
+// 能打字的条件（gateReason）：对方 idle、没弹框、输入框是空的、只有一个窗格不在 copy-mode、没有客户端 KW_QUIET_S 秒内按过键；不然排队，watchRelay 每拍（suggestLoop）再看。
+// 一拍只送一条；保温正在打字（kwFiring）时不送。「知会，不用回」（isFyi）不打字，攒着跟下一条一起带过去。
+// 只读服务、试验服务只记 dry、不打字（同保温的 M3）；试验场要真打：CCBOARD_RELAY_SANDBOX=1，并且 CCBOARD_TMUX_SOCKET 指着 ~/.cc-board 以外的私有套接字。
+// 日志：relay <时间> <发件人>(<名字>) → <收件人> <状态> <原因> | <第一行>，同时追加进 <数据目录>/relay.log（只读服务不写）；队列存 <数据目录>/relay.json。
+const RELAY_RO = READONLY ? '只读' : '';
+const RELAY_SB = SANDBOX && !(process.env.CCBOARD_RELAY_SANDBOX === '1' && process.env.CCBOARD_TMUX_SOCKET && !TMUX_SOCKET.startsWith(path.join(REAL_HOME, '.cc-board') + path.sep)) ? '试验服务' : '';
+const RELAY_LOG = path.join(DATA, 'relay.log');
+const RELAY_GONE_MS = 60000;                      // 收件人一两轮不在墙上（会话登记正写到一半）不算没了，同 ALERT_FORGET_MS
+const RELAY_FAILS = 3;                            // sendTo 连着失败这么多次才算 failed
+const relayQ = new RelayQueue(READONLY ? null : path.join(DATA, 'relay.json')).load();
+const relayRates = new RateBook();
+const relayWhy = new Map(), relayGoneAt = new Map(), relayFails = new Map();   // 条目 id → 上次记的不送原因；收件人 sid → 第一次不在墙上的时刻；条目 id → sendTo 失败次数
+let relayLock = false;
+const relayGate = new RelayGate();                // 认发件人（lsof / ps）之前的全局门：同时最多 4 个在认，所有 POST 每分钟最多 120 个
+function relayLog(e, state, why) {
+  const line = relayLine({ at: Date.now(), from: e.from, to: e.to, state, why, body: e.body });
+  console.log(line);
+  if (!READONLY) appendLog(RELAY_LOG, line);        // 超过 2 MB 换成 relay.log.1
+}
+const relayPeer = (s) => ({ sid: s.sid, tmux: s.tmux || null, name: s.regName || s.title || '', provider: s.provider || 'claude' });
+// 发件人：按整条连接（对方端口 + 服务端口）找出客户端那一头的进程，沿父进程往上走；规则在 relay.mjs 的 findSender（lsof / ps 失败就拒、登记要对上 pid、一个 tmux 会话几个窗格就拒）
+function relaySenderOf(port, local) {
+  return findSender({ port, local, selfPid: process.pid, panes, sessions, regSid,
+    lsof: (p) => run(LSOF, ['-nP', '-a', '-iTCP:' + p, '-sTCP:ESTABLISHED', '-Fpn'], { timeout: CALLER_MS }),
+    ppid: (p) => run(PS, ['-o', 'ppid=', '-p', String(p)], { timeout: CALLER_MS }),   // 不用 ppidOf 的缓存：进程号会被重用
+  }).then((s) => (s ? relayPeer(s) : null));
+}
+// 调用方先 relayGate.enter() 占一个位子；这里等 lsof / ps 真的跑完才放（外面超时先回 null，位子照样占到命令结束）
+const relaySender = (port, local) => Promise.race([relaySenderOf(port, local).catch(() => null).finally(() => relayGate.leave()), sleep(CALLER_MS).then(() => null)]);
+const relayWho = (req) => { const busy = relayGate.enter(); return busy ? Promise.resolve({ busy }) : relaySender(req.socket.remotePort, req.socket.localPort).then((you) => ({ you })); };
+
+// 现在能不能往这个窗口打字：读屏认输入框和弹框、查窗格和客户端，再扫一遍登记用最新的状态核一次。回不送的原因，null = 能送。
+// relayAttempt 送之前、sendTo 拿到窗口的锁以后各调一次（排队等锁的这一会儿，前面那次的结论可能已经过期）
+async function relayGateNow(sid, tmux) {
+  const s = sessions.find((x) => x.sid === sid);
+  const prov = (s && s.provider) || 'claude';
+  const cap = await tmuxFor(tmux, ['capture-pane', '-e', '-p', '-t', tmux]);   // -e 带颜色：靠暗色认提示字
+  const box = cap.ok ? boxEmpty(prov, cap.out) : null;
+  const plain = await tmuxFor(tmux, ['capture-pane', '-p', '-t', tmux]);
+  const dialog = plain.ok ? (prov === 'droid' ? parseDroidDialog : parseDialog)(plain.out, true) : null;
+  const pg = await tmuxFor(tmux, ['list-panes', '-s', '-t', tmux, '-F', 'P #{pane_in_mode}', ';', 'list-clients', '-t', tmux, '-F', 'C #{client_activity}']);
+  const pane = pg.ok ? kwPaneGate(pg.out, Date.now() / 1000) : 'tmux-unknown';
+  let why = gateReason({ s, box, dialog, pane });
+  if (why) return why;
+  await scanSessions();                            // 读屏、查 tmux 这一会儿它可能被叫醒了
+  why = gateReason({ s: sessions.find((x) => x.sid === sid), box, dialog, pane });
+  if (why) return why === 'gone' ? 'gone?' : why;
+  const s2 = sessions.find((x) => x.sid === sid);   // 这次扫描里 sid 可能换到了别的窗口：屏幕和窗格是按 tmux 读的，对不上就不能往这个 tmux 粘贴
+  if (!s2 || s2.channel !== 'tmux' || s2.tmux !== tmux) return 'moved';
+  return null;
+}
+
+// 试送一条：回 'sent' / 'dry' / 'gone' / 'fail' 或不送的原因（条目留在 queued，原因变了才记日志）
+async function relayAttempt(e) {
+  const note = (why) => { if (relayWhy.get(e.id) !== why) { relayWhy.set(e.id, why); relayQ.mark(e.id, 'queued', why); relayLog(e, 'wait', why); } return why; };
+  if (relayLock || kwFiring) return note('busy');
+  const s = sessions.find((x) => x.sid === e.to.sid);
+  if (!s) {
+    if (!sessionsScanned || !panesAt) return note('not-ready');
+    const t0 = relayGoneAt.get(e.to.sid) || Date.now(); relayGoneAt.set(e.to.sid, t0);
+    if (Date.now() - t0 < RELAY_GONE_MS) return note('gone?');
+    for (const x of [e, ...relayQ.heldFor(e.to.sid)]) { relayQ.mark(x.id, 'expired', 'gone'); relayWhy.delete(x.id); relayLog(x, 'expired', 'gone'); }
+    return 'gone';
+  }
+  relayGoneAt.delete(e.to.sid);
+  if (s.channel !== 'tmux' || !s.tmux) return note('no-tmux');
+  const pre = gateReason({ s, box: true, pane: null });   // 别的都过了才去读屏幕
+  if (pre) return note(pre);
+  relayLock = true;
+  try {
+    const why = await relayGateNow(s.sid, s.tmux);
+    if (why) return note(why);
+    if (kwFiring) return note('busy');
+    const held = takeHeld(relayQ.heldFor(s.sid), Array.from(e.body).length).take;   // 攒着的知会带得下多少带多少，剩下的等下一条
+    const text = frame({ from: e.from, body: e.body, held, owner: CONFIG.relay.owner });
+    if (RELAY_RO || RELAY_SB) { relayQ.mark(e.id, 'failed', 'dry ' + (RELAY_RO || RELAY_SB)); relayWhy.delete(e.id); relayLog(e, 'dry', (RELAY_RO || RELAY_SB) + (held.length ? ' 带 ' + held.length + ' 条知会' : '')); return 'dry'; }
+    const r = await sendTo(s.sid, text, undefined, false, 'relay');
+    if (!r.ok && r.retry) return note(r.error || 'typed');   // 拿到窗口的锁以后再核一次没过：什么都没粘贴，不算失败
+    if (r.ok) {
+      const how = r.delivered ? 'delivered' : 'sent-unconfirmed';
+      relayQ.mark(e.id, 'sent', how); relayWhy.delete(e.id); relayFails.delete(e.id); relayLog(e, 'sent', how + (held.length ? ' 带 ' + held.length + ' 条知会' : ''));
+      for (const h of held) { relayQ.mark(h.id, 'sent', 'with ' + e.id); relayLog(h, 'sent', 'with ' + e.id); }
+      return 'sent';
+    }
+    const n = (relayFails.get(e.id) || 0) + 1, err = String(r.error || '').replace(/\s+/g, ' ');
+    if (n < RELAY_FAILS) { relayFails.set(e.id, n); note('send ' + err); return 'fail'; }
+    relayFails.delete(e.id); relayWhy.delete(e.id); relayQ.mark(e.id, 'failed', err); relayLog(e, 'failed', err);
+    return 'fail';
+  } finally { relayLock = false; }
+}
+async function watchRelay() {
+  if (!CONFIG.relay.on || kwFiring || relayLock) return;
+  for (const e of relayQ.expire()) { relayWhy.delete(e.id); relayLog(e, 'expired', 'ttl'); }
+  relayQ.arrive(findSession);
+  const live = new Set(relayQ.items.map((e) => e.id));
+  for (const m of [relayWhy, relayFails]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
+  const skip = new Set();
+  for (let i = 0; i < 8; i++) {                    // 排在前面的收件人送不了，后面别的收件人的照样能送；一拍最多打一条
+    const e = relayQ.next({ skip }); if (!e) return;
+    skip.add(e.to.sid);
+    const r = await relayAttempt(e);
+    if (r === 'sent' || r === 'dry' || r === 'fail') return;
+  }
+}
+
+// /api/relay、/api/relay/peers、/api/relay/status：只认本机端口、不带 Origin 的（命令行），口令在 handle() 里核过
+async function relayApi(req, u, rem) {
+  const no = (error, code = 200) => ({ code, body: { ok: false, error } });
+  if (READONLY) return no('只读服务不转发', 403);   // 预览之类的只读服务连通讯录也不给（1b 11/28）
+  const get = req.method === 'GET' && (u.pathname === '/api/relay/peers' || u.pathname === '/api/relay/status');
+  if (get) {
+    if (rem) return no('手机端口不能转发', 403);
+    if (req.headers.origin !== undefined) return no('页面不能当发件人', 403);   // 空的 Origin 头也算带了
+    if (!CONFIG.relay.on) return no('转发没有打开（config.json 的 relay）');
+  }
+  if (req.method === 'GET' && u.pathname === '/api/relay/peers') {
+    const w = await relayWho(req);
+    if (w.busy) return no(w.busy);
+    const you = w.you;
+    const peers = sessions.filter((s) => s.channel === 'tmux' && s.tmux).map((s) => ({ ...relayPeer(s), status: s.status, self: !!you && you.sid === s.sid,
+      why: you ? (you.sid === s.sid ? '你自己' : senderCheck({ sender: you, target: s })) : null }));
+    return { body: { ok: true, you, peers } };
+  }
+  if (req.method === 'GET' && u.pathname === '/api/relay/status') {
+    const e = relayQ.get(String(u.searchParams.get('id') || '')), w = e ? await relayWho(req) : { you: null };
+    if (w.busy) return no(w.busy);
+    const you = w.you;
+    if (!e || !you || !e.from || e.from.sid !== you.sid) return no('没有这一条（id 不对、已经清掉了，或者不是你发的）');   // 只给发件人自己看（1b 11/28：不让别的窗口按 id 查别人发的）
+    return { body: { ok: true, id: e.id, state: e.state, why: e.why, fyi: e.fyi, at: e.at, sentAt: e.sentAt, from: { tmux: e.from.tmux, name: e.from.name }, to: { tmux: e.to.tmux } } };
+  }
+  if (u.pathname !== '/api/relay') return no('not found', 404);
+  if (req.method !== 'POST') return no('method', 405);
+  const flood = relayGate.admit();                 // 所有 POST 每分钟最多 120 个：在读请求体、跑 lsof 之前就拦
+  if (flood) { relayLog({ from: {}, to: {}, body: '' }, 'rejected', flood); return no(flood); }
+  let body; try { body = await readBody(req, 64000); } catch { relayLog({ from: {}, to: {}, body: '' }, 'rejected', 'bad-body'); return no('请求体读不了（要 JSON，不超过 64 KB）'); }
+  const draft = { from: { tmux: null, name: '' }, to: { tmux: body && typeof body === 'object' ? String(body.to ?? '').slice(0, 64) : null }, body: body && typeof body === 'object' ? String(body.text ?? '') : '' };
+  const reject = (why, e = draft) => { relayLog(e, 'rejected', why); return no(why); };
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return reject('请求体要是 JSON 对象 { to, text }');
+  let why = senderCheck({ body, origin: req.headers.origin, remote: !!rem });
+  if (why) return reject(why);
+  if (!CONFIG.relay.on) return reject('转发没有打开（config.json 的 relay）');
+  const w = await relayWho(req);
+  if (w.busy) return reject(w.busy);
+  const from = w.you;
+  draft.from = from || draft.from;
+  why = senderCheck({ body, sender: from });
+  if (why) return reject(why);
+  const t = resolveTarget(body.to, sessions);
+  if (t.error) return reject(t.error);
+  draft.to = { sid: t.s.sid, tmux: t.s.tmux || null };
+  why = senderCheck({ body, sender: from, target: t.s });
+  if (why) return reject(why);
+  if (t.s.channel !== 'tmux' || !t.s.tmux) return reject('它不在总控台的 tmux 里（开在 Ghostty 标签里的读不了屏幕），转不过去');
+  if (relayQ.pendingFor(t.s.sid) >= RELAY_PENDING_MAX) return reject('对方那边排的太多了（排着 ' + RELAY_PENDING_MAX + ' 条以上），等它收一收再发');
+  why = relayRates.check(from.sid, t.s.sid);
+  if (why) return reject(why);
+  const n = neutralize(body.text);
+  if (!n.ok) return reject(n.error);
+  relayRates.note(from.sid, t.s.sid);
+  const fyi = isFyi(n.text);
+  const e = relayQ.add({ from, to: draft.to, body: n.text, fyi });
+  relayLog(e, e.state, fyi ? 'fyi' : null);
+  if (fyi) return { body: { ok: true, id: e.id, state: 'held' } };
+  const r = await relayAttempt(e);
+  const cur = relayQ.get(e.id) || e;
+  return { body: { ok: true, id: e.id, state: cur.state === 'sent' ? 'sent' : cur.state === 'queued' ? 'queued' : cur.state, why: cur.state === 'sent' ? null : cur.why || r } };
+}
 // config 里 org.chief 指向的文件（比如总管窗口自己维护的 state.json）：读 session_id 和 generation，最多每 10 秒读一次。
 // 文件不在、不是 JSON、没有 session_id 都当成「没点名」，org.mjs 就按名字里的总管字样认。不往这个文件里写任何东西。
 let chiefMemo = { at: 0, sid: null, gen: null };
@@ -3887,6 +5372,32 @@ async function autoTrustDroid(name) {
   }
   return { ok: false, why: n ? 'still-dialog' : 'timeout' };
 }
+// Antigravity 的信任屏只替自动开的窗口点（agySkip 成立的：config 的 antigravityAuto 开着、不是他本人开的）。
+// 带了 --dangerously-skip-permissions，agy 1.5.20 在没信任过的文件夹里照样先弹这一屏；任务在屏后面照跑，但屏一直挡着输入框，后续发话和转发都打不进去。
+// 信任记在 agy 全局的 settings.json（trustedWorkspaces），总控台不写它的全局设置，所以按屏幕点。他本人开的照旧他自己点
+async function autoTrustAgy(name) {
+  const end = Date.now() + TRUST_WAIT;
+  let n = 0;
+  while (Date.now() < end && n < DROID_TRUST_TRIES) {
+    await sleep(n ? DROID_TRUST_RECHECK : 400);
+    if (!Object.hasOwn(agys, name)) return { ok: false, why: 'gone' };
+    const cap = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);
+    if (!cap.ok) return { ok: false, why: 'gone' };
+    if (!agyTrustScreen(cap.out)) { if (n) return { ok: true, why: 'answered' }; if (/\? for shortcuts/.test(cap.out)) return { ok: true, why: 'no-dialog' }; continue; }
+    const cap2 = await tmuxFor(name, ['capture-pane', '-p', '-t', name]);   // 按之前再抓一次：两次之间屏幕换了（别的框、他在打字），就这一轮不按
+    if (!cap2.ok) return { ok: false, why: 'gone' };
+    if (!agyTrustScreen(cap2.out)) continue;
+    const r = await tmuxFor(name, ['send-keys', '-t', name, 'Enter']); n++;
+    console.log(`trust ${new Date().toISOString()} ${name} agy ${r.ok ? 'yes' : 'fail ' + r.err}${n > 1 ? '（第 ' + n + ' 次）' : ''}`);
+    if (!r.ok) return { ok: false, why: 'answered' };
+  }
+  return { ok: false, why: n ? 'still-dialog' : 'timeout' };
+}
+// 调用方不等它（卡片先出来），没点成只能靠日志看出来；返回值照旧不交给调用方
+function trustAgyNoted(name) {
+  const fail = (why) => console.log(`trust ${new Date().toISOString()} ${name} agy fail ${String(why).replace(/\s+/g, ' ').slice(0, 200)}`);
+  autoTrustAgy(name).then((t) => { if (!t || !t.ok) fail(t && t.why); }, (e) => fail((e && e.message) || e));
+}
 const SAFE_ARG = /^[\w.\-:\[\]\/]{1,64}$/;
 // 新任务不问「放哪个文件夹」（Khalil 11/12：「我也懒得去管……你就应该自己很聪明的去找应该在哪个项目文件夹，甚至新开一个文件夹」）。
 // 会话一律开在主目录：共用的记忆和规矩只有在这里才读得到，它靠这些才找得对项目。再附下面这一段让它自己定文件夹；
@@ -3894,7 +5405,6 @@ const SAFE_ARG = /^[\w.\-:\[\]\/]{1,64}$/;
 const FOLDER_NOTE = '\n\n<system-reminder>这条任务是从总控台新建的，工作目录是主目录。用户没有指定文件夹，也不想被问放在哪里。请自己判断它属于哪个现有项目（先查记忆和 ~/Projects 下的文件夹），在那个项目的文件夹里做；是全新的东西就在 ~/Projects 下新建一个文件夹。不要把工程文件直接放在主目录。</system-reminder>';
 const sameDir = (a, b) => { try { return fs.realpathSync(a) === fs.realpathSync(b); } catch { return a === b; } };
 async function newSession(prompt, cwd, opt = {}) {
-  await acctWait();
   let dir = String(cwd || '~').trim().replace(/^~(?=$|\/)/, HOME);
   if (!path.isAbsolute(dir)) dir = path.join(HOME, dir);
   try { if (!fs.statSync(dir).isDirectory()) throw new Error(); } catch { return { ok: false, error: '没有这个文件夹：' + dir }; }
@@ -3918,15 +5428,27 @@ async function newSession(prompt, cwd, opt = {}) {
   // 他从界面（含手机远程）新建、没明说账号的（「默认」、⌘T）：默认号这周或这 5 小时的读数到了 accountFallback.at 才退回 accountFallback.to（11/22）。
   // 只认带 Origin 的界面请求（opt.fromUi）：接口不带 account 的照旧开默认号（总管 4c：「保持现状」）；明说了账号的一律照明说的。
   // 退回的号钥匙串里没 token、或它自己也到了 toMax：照旧开默认号，不因为退不了就不开
-  let fell = null;
-  if (want && !opt.account && opt.fromUi === true && provider === 'claude' && CONFIG.accountFallback) {
+  let fell = null, picked = null, autoHard = null, pickSeq = 0;   // autoHard：Auto 因为硬线一个都不派（照旧开默认号，也不再走 accountFallback）
+  // accountAuto（12/20）：没明说账号的 Claude 新任务按 order 挑第一个没到线的号，代替下面的 defaultAccount + accountFallback。
+  // 只管他本人从界面（含手机远程）开的；api: true 时别的窗口经接口开、没带 account 的也挑。明说了账号的一律照明说的。
+  // 挑不出（号表还没读完、一个有 token 的都没有、全都到线而能兜底的只剩过了硬线的号）就照旧走下面那条。名字别叫 autoOn：模块里已有一个 autoOn()（自动续跑开关，审稿小事）
+  const acctAuto = !opt.account && provider === 'claude' && !gem && CONFIG.accountAuto && (opt.fromUi === true || CONFIG.accountAuto.api);
+  if (acctAuto && !acctLoaded) { try { await refreshAccounts(); } catch (e) { console.log(`account ${new Date().toISOString()} - accountAuto 等号表没等到：${e.message}`); } }   // Codex 审稿第 1 条：刚起的服务号表还空着，不等就会绕过 Auto（钥匙串每个号限时 5 秒）
+  if (acctAuto) {
+    const p = autoPick(); pickSeq = ++autoSeq;   // 挑号的先后：开完的先后可能反过来（Codex 第五轮第 3 条）
+    if (p.id) { want = p.id; picked = p; }
+    else if (!acctLoaded) console.log(`account ${new Date().toISOString()} - accountAuto 先不挑：服务刚起，钥匙串的号表还没读完，照旧开 ${want || '钥匙串当前登录的号'}`);   // 审稿第 7 条：别说成「没 token」，把人引去查钥匙串
+    else if (p.allOver) { autoHard = p; console.log(`account ${new Date().toISOString()} - Auto 挑号：全都到线${nrd(p)}、能兜底的只剩过了硬线${nrd(p)}的号，照旧开 ${want || '钥匙串当前登录的号'}`); }   // note 等开成了再写（复审第 4 条）
+    else console.log(`account ${new Date().toISOString()} - accountAuto 一个号都挑不出来（${p.skipped.map((x) => x.id + ' ' + x.why).join('，')}），照旧开 ${want || '钥匙串当前登录的号'}`);
+  }
+  if (!picked && !autoHard && want && !opt.account && opt.fromUi === true && provider === 'claude' && CONFIG.accountFallback) {
     const d = pickDefault(CONFIG.defaultAccount, CONFIG.accountFallback, LIMITS.claude, Date.now()), kw = (k) => (k === 'week' ? '周' : '5 小时');
     const to = d.from ? acctList.find((a) => a.id === d.id) : null;
     if (to && to.ready) { want = d.id; fell = d; }
     else if (d.from) console.log(`account ${new Date().toISOString()} - 默认号 ${d.from} ${kw(d.key)}额度 ${d.used}%，该退回 ${d.id}，但它${to ? '钥匙串里没有 token' : '还不在号表里'}，照旧开 ${d.from}`);
     else if (d.blocked) {
       const b = d.blocked, s = `默认号 ${CONFIG.defaultAccount} ${kw(b.key)}额度 ${b.used}%，该退回的 ${b.to} ${kw(b.toKey)}额度也到了 ${b.toUsed}%（线 ${CONFIG.accountFallback.toMax}%），照旧开 ${CONFIG.defaultAccount}`;
-      console.log(`account ${new Date().toISOString()} - ${s}`); noteOnce('blocked|' + b.key + '|' + b.resetsAt, s);
+      console.log(`account ${new Date().toISOString()} - ${s}`); noteOnce('blocked|' + b.key + '|' + b.resetsAt, s, CONFIG.accountFallback.note);
     }
   }
   if (want && provider === 'claude') {
@@ -3960,10 +5482,29 @@ async function newSession(prompt, cwd, opt = {}) {
   let r = await openSession(name, args);             // 每个窗口一台 tmux（P0-0）
   if (r.gone && cl) { args[args.length - cl.length] = await refindClaude(name); name = newName(); r = await openSession(name, args); }   // 一开就退了：重开一次。claude 那段总在 argv 最后（选号的 zsh、Code Mode 的 env 都包在它外面），只换它的路径
   if (r.gone && gemMk) { args.length = base; args.push(...gemMk(await refindClaude(name))); name = newName(); r = await openSession(name, args); }   // Gemini 窗口同样重开一次
-  if (!r.ok) return r.gone ? { ok: false, error: gem ? GONE_GEM_MSG : cl ? GONE_MSG : '会话一开就退了' } : r;
+  if (!r.ok) return r.gone ? { ok: false, error: gem ? GONE_GEM_MSG : cl ? claudeGoneMessage(args[args.length - cl.length]) : '会话一开就退了' } : r;
   launches.set(name, { at: Date.now(), prompt: shown, cwd: dir, provider });
-  if (acct) console.log(`account ${new Date().toISOString()} ${name} ${acct.id}${opt.account ? '' : ' default'}${fell ? ` fallback ${fell.from} ${fell.key} ${fell.used}%` : ''}`);
-  if (fell) noteOnce(fell.from + '|' + fell.key + '|' + fell.resetsAt, `默认号 ${fell.from} ${fell.key === 'week' ? '周' : '5 小时'}额度 ${fell.used}%（到了 ${CONFIG.accountFallback.at}%），新任务从 ${name} 起开在 ${fell.id}；${hmOf(fell.resetsAt)} 重置后回到 ${fell.from}`);
+  const kwOf = (k) => (k === 'week' ? '周' : k === 'five_hour' ? '5 小时' : '');
+  const skipText = (p) => p.skipped.map((x) => x.why === 'token' ? `${x.id} 钥匙串里没读到 token` : x.why === 'noread' ? `${x.id} 读不到周额度（硬线号，读不到不派）` : `${x.id} ${kwOf(x.why)} ${x.used}%（线 ${x.line}%${x.hard ? '，硬线' : ''}）`).join('，');
+  if (acct) console.log(`account ${new Date().toISOString()} ${name} ${acct.id}${opt.account ? '' : picked ? ' auto' : ' default'}${fell ? ` fallback ${fell.from} ${fell.key} ${fell.used}%` : ''}${picked && picked.skipped.length ? ` skip ${picked.skipped.map((x) => x.why === 'token' || x.why === 'noread' ? x.id + ' ' + x.why : `${x.id} ${x.why} ${x.used}%`).join(' ')}${picked.allOver ? ' all-over' : ''}` : ''}`);
+  // 挑到 order 第一个以外的号、或全都到线：往 accountAuto.note 追加一行给总管看；同一个号、同一个让它跳过的额度窗口只写一次
+  // 先后号不比上次大（并发时先挑、后开完的那张）：跳过、兜底、恢复的 note 都不写，记账也不动，不然 note 停在过时的状态上（Droid 审第 3 条）
+  const ap = picked || autoHard, tr = ap ? autoTrack(autoSt, ap, CONFIG.accountAuto.order, pickSeq) : null;
+  const ek = (x) => x.id + ':' + x.why + ':' + (x.backAt || '') + ':' + (autoEp.get(x.id) || 0);   // 去重键带「这个号第几轮」：读不到没有回来的时刻，恢复以后再读不到、再恢复，键不变就漏写（Droid 审第 2 条）
+  if (tr && tr.fresh && picked && picked.skipped.length) {
+    const back = picked.skipped.filter((x) => x.backAt).map((x) => x.backAt).sort((a, b) => a - b)[0];   // 跳过的号里最早「所有过线窗口都重置」的那一刻：过了它，新任务自己回到前面的号
+    noteOnce('auto|' + picked.id + '|' + picked.skipped.map(ek).join(','),
+      picked.allOver ? `Auto 挑号：${skipText(picked)}，全都到线${nrd(picked)}，新任务从 ${name} 起开在剩得最多的 ${picked.id}（开出来可能会卡额度）`
+        : `Auto 挑号：${skipText(picked)}，新任务从 ${name} 起开在 ${picked.id}${back ? `；${hmOf(back)} 起有号重置，之后的新任务自己回到前面的号` : ''}`,
+      CONFIG.accountAuto.note);
+  }
+  if (tr && tr.fresh && autoHard) noteOnce('autohard|' + autoHard.skipped.map(ek).join(','),
+    `Auto 挑号：${skipText(autoHard)}，全都到线${nrd(autoHard)}、能兜底的只剩过了硬线${nrd(autoHard)}的号，新任务从 ${name} 起照旧开 ${acct ? acct.id : '钥匙串当前登录的号'}`, CONFIG.accountAuto.note);   // 开成了才写，写的是真开在哪（复审第 4 条）
+  if (tr) {   // 号恢复了也写一行；记账规则见 accounts.mjs 的 autoTrack。写进去了才从记账里删、这个号进下一轮
+    autoSt = tr;
+    for (const [id, at] of autoSt.back) if (noteOnce('autoback|' + id + '|' + (at || '') + '|' + (autoEp.get(id) || 0), `Auto 挑号：${id} 的额度回到线下了，新任务从 ${name} 起又会挑它`, CONFIG.accountAuto.note)) { autoSt.was.delete(id); autoEp.set(id, (autoEp.get(id) || 0) + 1); }
+  }
+  if (fell) noteOnce(fell.from + '|' + fell.key + '|' + fell.resetsAt, `默认号 ${fell.from} ${fell.key === 'week' ? '周' : '5 小时'}额度 ${fell.used}%（到了 ${CONFIG.accountFallback.at}%），新任务从 ${name} 起开在 ${fell.id}；${hmOf(fell.resetsAt)} 重置后回到 ${fell.from}`, CONFIG.accountFallback.note);
   const codeMode = provider === 'claude' && opt.codeMode === true;
   if (codeMode) console.log(`codemode ${new Date().toISOString()} ${name} new on`);
   if (gem) console.log(`gemini ${new Date().toISOString()} ${name} new ${model}`);
@@ -3971,7 +5512,7 @@ async function newSession(prompt, cwd, opt = {}) {
   if (pin) { pins[name] = { ...pin, at: Date.now() }; savePins(); }
   if (provider === 'codex') { agents[name] = { cwd: dir, at: Date.now(), prompt: shown, sid: null, rollout: null, model, effort }; saveAgents(); }
   else if (CONFIG.autoTrust) autoTrust(name).catch(() => {});   // config 里打开就替他点，开在哪个文件夹都一样；不等它，卡片先出来
-  return { ok: true, name, ...(nm ? { claudeName: nm.name } : {}), project: pin, account: acct ? acct.id : null, codeMode, ...(gem ? { gemini: model } : {}), ...(fell ? { fallback: { from: fell.from, key: fell.key, used: fell.used } } : {}) };
+  return { ok: true, name, ...(nm ? { claudeName: nm.name } : {}), project: pin, account: acct ? acct.id : null, codeMode, ...(gem ? { gemini: model } : {}), ...(fell ? { fallback: { from: fell.from, key: fell.key, used: fell.used } } : {}), ...(picked ? autoReply(picked) : autoHard ? autoReply(autoHard, true) : {}) };
 }
 // Droid 新窗口：droid --cwd <文件夹> [--auto low|medium] [--settings <文件>] -- "<任务>"（任务前一律加 --：以 - 开头的任务不会被当成参数）。不接的一律报错、不开（悄悄丢掉，调用方会以为生效了；和写错档位同一个理由）
 // 模型和强度：交互版 droid 没有 -m / -r，只能写进 --settings 的文件（只在这个进程里合进它的设置）。model 要在 droid exec --help 的清单里，effort 要是这个模型认的（droidPick）
@@ -4007,42 +5548,59 @@ async function newDroid(prompt, dir, opt) {
 }
 
 // Antigravity 新窗口：agy [--model <id>] --settings <本窗口的设置文件> [-i "<任务>"]。任务原文照他写的，不附 FOLDER_NOTE（开在 ~/Projects，见 agyDir）
-async function openAgy(name, dir, { model, text, cid } = {}) {
+async function openAgy(name, dir, { model, text, cid, skip } = {}) {
   const settings = agySetFile(name);
   try { fs.mkdirSync(AGY_DIR, { recursive: true }); fs.writeFileSync(settings, JSON.stringify(agySettings(process.execPath, path.join(DIR, 'agy.mjs'), agyTapFile(name)))); }
   catch (e) { return { ok: false, error: '写不了 agy 的设置文件：' + (e.code || e.message) }; }
-  const r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...agyArgs({ bin: agyBin, model, settings, text, cid })]);
+  const r = await openSession(name, ['-x', '160', '-y', '48', '-c', dir, ...agyArgs({ bin: agyBin, model, settings, text, cid, skip })]);
   if (!r.ok) dropAgyFiles(name);
   return r;
 }
 async function newAgy(prompt, dir, opt) {
   if (!CONFIG.antigravity) return { ok: false, error: 'Antigravity 没有打开（config.json 的 antigravity）' };
-  const bad = agyReject(opt, opt.human === true, agyModels && agyModels.ids); if (bad) return { ok: false, error: bad };
+  const bad = agyReject(opt, agyHuman(opt.human), agyModels && agyModels.ids); if (bad) return { ok: false, error: bad };
   if (!agyBin) return { ok: false, error: '这台机器上没找到 agy 命令' };
+  const auto = opt.human !== true, name = newName();   // auto：不是他本人开的（agySkip 成立的那种），过机械上限、计数；他本人开的不查不数
+  const capNo = auto ? agyAutoGate() : ''; if (capNo) { console.log(`agy ${new Date().toISOString()} - reject cap ${capNo}`); return { ok: false, error: capNo }; }
+  if (auto) agyHold(name, { prompt: '', cwd: dir });   // 数和占位都在第一个 await 之前
   const files = await cleanFiles(opt.files);
   let text = (prompt || '').trim();
   if (files.length) text = (text ? text + '\n\n' : '') + '附件（先看这些文件再开始）：\n' + files.join('\n');
   const pin = opt.project ? pinnable(opt.project.key, opt.project.name) || null : null;   // 钉住：和 newSession 同一个规矩（写法不同是为了不和改坏版 pin-trusts-client 的原文撞）
   const model = String(opt.model || '').trim();
-  const name = newName(), at = Date.now();
-  agys[name] = { cwd: dir, at, prompt: text, cid: null, file: null, model: model || null, opening: true };   // 占位：开窗口这两秒里闸也认得出它
-  const r = await openAgy(name, dir, { model, text });
-  if (!r.ok) { delete agys[name]; return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
-  launches.set(name, { at, prompt: text, cwd: dir, provider: 'antigravity' });
+  const at = Date.now();
+  agys[name] = { cwd: dir, at, prompt: text, cid: null, file: null, model: model || null, opening: true, ...(auto ? { auto: true } : {}) };   // 占位：开窗口这两秒里闸也认得出它
+  const skip = agySkip(opt.human);
+  const r = await openAgy(name, dir, { model, text, skip });
+  if (!r.ok) { delete agys[name]; agyUnhold(name); return r.gone ? { ok: false, error: '会话一开就退了' } : r; }
+  launches.set(name, { at, prompt: text, cwd: dir, provider: 'antigravity', ...(auto ? { auto: true } : {}) });
   if (pin) { pins[name] = { ...pin, at }; savePins(); }
   if (agys[name]) delete agys[name].opening; saveAgys();
-  console.log(`agy ${new Date().toISOString()} ${name} new model=${model || '-'}`);
+  console.log(`agy ${new Date().toISOString()} ${name} new model=${model || '-'}${skip ? ' auto' : ''}`);
+  if (skip) trustAgyNoted(name);   // 自动开的才替它点信任屏；不等它，卡片先出来
   return { ok: true, name, project: pin, account: null, codeMode: false, ...(model ? { model } : {}) };
 }
 // 退回时让总管知道（总管 khalil-4c 11/22 要的）：config 的 accountFallback.note 写了文件就追加一行。同一件事（同一个号、同一个额度窗口）只写一次（只记在内存：服务重启后可能再写一次）。
 // 试验服务只往它自己的数据目录里写：拿真 config 拷贝起的试验服务不能往总管的 fyi.md 写假记录（11/22 审查）
 const fellNoted = new Set();
+const autoEp = new Map();   // 号 → 第几轮（每写一次「恢复」加一），进 note 的去重键
+const nrd = (p) => (p.skipped.some((x) => x.why === 'noread') ? '或读不到' : '');   // 有号读不到时别只说「到线」（Droid 审第 5 条）
+let autoSt = { was: new Map(), seq: 0 }, autoSeq = 0;   // Auto 挑号的恢复记账（autoTrack）；autoSeq 给每次挑号编先后
 const hmOf = (ms) => { const d = new Date(ms), z = (n) => String(n).padStart(2, '0'); return `${d.getMonth() + 1}/${d.getDate()} ${z(d.getHours())}:${z(d.getMinutes())}`; };
-function noteOnce(k, text) {
-  const fb = CONFIG.accountFallback; if (!fb || !fb.note || READONLY || fellNoted.has(k)) return;
-  fellNoted.add(k);
-  if (SANDBOX && !path.resolve(fb.note).startsWith(path.resolve(DATA) + path.sep)) { console.log(`account ${new Date().toISOString()} - 试验服务只往自己的数据目录里写退回记录，不写 ${fb.note}`); return; }
-  try { fs.appendFileSync(fb.note, `- ${hmOf(Date.now())} 总控台：${text}\n`); } catch (e) { console.log(`account ${new Date().toISOString()} - 退回的记录写不进 ${fb.note}：${e.code || e.message}`); }
+// file：写到哪（accountFallback.note 或 accountAuto.note）；没写就不记
+function noteOnce(k, text, file) {
+  if (!file || READONLY || fellNoted.has(k)) return true;   // 回 true = 不用再试（写进去了、早写过、不用写）
+  if (SANDBOX && !path.resolve(file).startsWith(path.resolve(DATA) + path.sep)) { fellNoted.add(k); console.log(`account ${new Date().toISOString()} - 试验服务只往自己的数据目录里写退回记录，不写 ${file}`); return true; }
+  try { fs.appendFileSync(file, `- ${hmOf(Date.now())} 总控台：${text}\n`); fellNoted.add(k); return true; } catch (e) { console.log(`account ${new Date().toISOString()} - 退回的记录写不进 ${file}：${e.code || e.message}（下次再试）`); return false; }   // 写进去了才算记过（Codex 审稿第 5 条）
+}
+// 应答里怎么说 Auto 挑的号：auto 一栏给界面和调用方看跳过了谁、为什么；跳过的号里有带读数的，再带一个和 accountFallback 一样的 fallback（取第一个有读数的），界面现成的提示条（「主号周额度用了 100%，这个任务开在了备用2」）直接用
+function autoReply(p, held = false) {
+  const back = p.allOver ? p.skipped.filter((x) => x.backAt).map((x) => x.backAt).sort((a, b) => a - b)[0] : 0;   // 全都到线：最早有号回来的那一刻，界面提示条说「最早几点有号恢复」（4c 12/20）
+  const out = { auto: { skipped: p.skipped.map((x) => ({ id: x.id, why: x.why, ...(x.used !== undefined ? { used: x.used, line: x.line } : {}), ...(x.hard ? { hard: true } : {}) })), ...(p.allOver ? { allOver: true } : {}), ...(held ? { held: true } : {}), ...(back ? { back } : {}) } };
+  if (held) return out;   // 能兜底的只剩过了硬线的号、照旧开了默认号：不是「从哪个号退到哪个号」，不带 fallback
+  const f = p.skipped.find((x) => x.why !== 'token' && x.why !== 'noread' && x.id !== p.id);   // 没 token 的没有读数，提示条说不出「用了多少」，从第一个有读数的算起；全都到线兜底兜回它自己时不算「退」
+  if (f) out.fallback = { from: f.id, key: f.why, used: f.used };
+  return out;
 }
 
 // 新开的会话如果卡在「是否信任这个文件夹」，界面上给一个确认按钮
@@ -4051,26 +5609,175 @@ async function pendingLaunches() {
   const out = [];
   const onWall = new Set(allSessions.filter((x) => x.tmux).map((x) => x.tmux));
   for (const k of [...launches.keys()]) if (!panes.some((p) => p.name === k)) launches.delete(k);
+  for (const k of [...dupPanes.keys()]) if (!panes.some((p) => p.name === k)) dupPanes.delete(k);
   for (const pane of panes) {
     if (onWall.has(pane.name)) { launches.delete(pane.name); continue; }
+    if (offHas(pane)) continue;                                 // 确定不在的 Droid / Antigravity 窗格（那台一直超时、pid 已死）：不当成「启动中」
     if (agents[pane.name] && !CONFIG.codex) continue;           // codex 没打开：以前起的 Codex 窗格不当成「启动中」
     if (droids[pane.name] && !CONFIG.droid) continue;
-    if (agys[pane.name] && !CONFIG.antigravity) continue;
+    if ((agys[pane.name] || fs.existsSync(agyTapFile(pane.name))) && !CONFIG.antigravity) continue;   // 登记丢了、只剩 tap 的 agy 窗格同样不当成「启动中」
     const L = launches.get(pane.name) || { at: pane.created, prompt: '', cwd: pane.cwd };
     const cap = await tmuxAt(pane.sock, ['capture-pane', '-p', '-t', pane.name]);
     const screen = cap.ok ? cap.out : '';
-    out.push({ name: pane.name, prompt: L.prompt, cwd: L.cwd, at: L.at, provider: L.provider || (agents[pane.name] ? 'codex' : droids[pane.name] ? 'droid' : agys[pane.name] ? 'antigravity' : 'claude'), dialog: Object.hasOwn(droids, pane.name) ? parseDroidDialog(screen) : parseDialog(screen),
-      screen: Date.now() - L.at > 20000 ? screenLines(screen, 12) : '' });
+    out.push({ name: pane.name, prompt: L.prompt, cwd: L.cwd, at: L.at, provider: L.provider || (agents[pane.name] ? 'codex' : droids[pane.name] ? 'droid' : agys[pane.name] ? 'antigravity' : 'claude'), dialog: Object.hasOwn(droids, pane.name) ? parseDroidDialog(screen) : askScreenOn(pane.name, screen) ? null : parseDialog(screen),   // AskUserQuestion 不读成半张框（12/1 第二次审查 2；判法和 answerRoute 同一个）
+      screen: Date.now() - L.at > 20000 ? screenLines(screen, 12) : '', ...(dupPanes.has(pane.name) ? { dup: dupPanes.get(pane.name).keep } : {}) });   // dup：同一段对话的重复份，领回的是 dup 这个窗格
   }
   return out;
 }
 
 // ───────────── 循环 ─────────────
 
-let pending = [];
+let pending = [], pendN = 0, pendDone = 0;
+// /api/new 开完当场算一次「启动中」（不等 4 秒的 slowLoop）。两份交错时晚开始的赢：先开始、后算完的那份（没看到新窗格）不盖掉新的
+async function refreshPending() { const n = ++pendN; const p = await pendingLaunches(); if (n > pendDone) { pendDone = n; pending = p; } }
+// park:start ── 闲窗口停放：影子阶段（12/13）──
+// 内存压力 2、4 档时，每 PARK_TICK_MS 把墙上的会话过一遍停放条件（park.mjs 的 parkRound），只写日志：会停谁（park-shadow … would）、为什么不停（… hold）。
+// 这一段只读：不停进程、不打字、不写归档条目、不改转发和判官的答案，也没有钩子健康检查（那是真停放阶段的事）。test/park.test.mjs 按源码核这一段里没有那些入口。
+// 开关是 config.json 的 autoPark：'shadow' 跑影子；'on' 还没实现，也按 shadow 跑；别的值、没写都是 off。PARK_CFG_MS 热读一次，改了不用重启。
+// 只多写两份文件：waiton.json（小模型答的「在等谁」）和 park-scan.json（定时扫描的续扫位置），都是先写临时文件再 rename。
+const PARK_TICK_MS = (SANDBOX && Number(process.env.CCBOARD_PARK_TICK_MS)) || 60000;
+const PARK_CFG_MS = 10000;
+const PARK_SUB_MS = 24 * 3600000;           // 「闲下来通知」的订阅一天没清掉就不算了
+let parkCfg = { at: 0, v: { mode: 'off', peer: false }, desc: 'off', onNoteAt: 0 };   // 起点当作 off（同 kwCfg）：没写 autoPark 的机器启动时不多记一行（「写坏的 config 只有一行说明」）
+function parkConf() {
+  const now = Date.now();
+  if (now - parkCfg.at < PARK_CFG_MS) return parkCfg.v;
+  let v = { mode: 'off', peer: false }, raw, why = '';
+  if (CONFIG_OK) try {
+    const c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+    if (c && typeof c === 'object' && !Array.isArray(c)) { raw = c.autoPark; v = { mode: parkMode(raw), peer: c.parkWaitingPeer === true }; }
+  } catch (e) { why = '（读不了或写错：' + e.message + '）'; }
+  const desc = v.mode + (v.peer ? '、parkWaitingPeer' : '') + why;
+  if (desc !== parkCfg.desc || (!parkCfg.at && raw !== undefined)) console.log(`config ${new Date(now).toISOString()} autoPark → ${desc}`);   // 第一次读：写了 autoPark 就记（写错的 "ON" 也看得到按 off）；没写、默认 off 不记
+  let onNoteAt = parkCfg.onNoteAt;
+  if (raw === 'on' && now - onNoteAt >= 86400000) { onNoteAt = now; console.log(`config ${new Date(now).toISOString()} autoPark 写的是 on：真停放还没实现，按 shadow 跑`); }
+  parkCfg = { at: now, v, desc, onNoteAt }; return v;
+}
+const WAITON_FILE = path.join(DATA, 'waiton.json');
+const PARK_SCAN_FILE = path.join(DATA, 'park-scan.json');
+const waitOn = new Map();       // sid → { at: 那次交付的 resultAt, v: 'pending' | peer | time | external | unknown, why, failAt, seen }
+const parkScan = new Map();     // sid → scanTimers 的续扫位置和计数
+const parkLoad = (file, keep) => { try { const j = JSON.parse(fs.readFileSync(file, 'utf8')); if (j && typeof j === 'object' && !Array.isArray(j)) for (const [k, x] of Object.entries(j)) if (SID_RE.test(k) && x && typeof x === 'object') keep(k, x); } catch {} };
+parkLoad(WAITON_FILE, (k, x) => { if (typeof x.at === 'string' && WAIT_ONS.includes(x.v)) waitOn.set(k, { at: x.at, v: x.v, why: String(x.why || '').slice(0, 120), failAt: Number(x.failAt) || 0, seen: Date.now() }); });
+parkLoad(PARK_SCAN_FILE, (k, x) => { if (typeof x.file === 'string' && Number.isFinite(x.off)) parkScan.set(k, { ...x, seen: Number(x.seen) || Date.now() }); });
+function parkSave(file, map, skip) {
+  if (READONLY) return;
+  const out = {}; for (const [k, x] of map) if (!skip || !skip(x)) out[k] = x;
+  try { const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(out)); fs.renameSync(tmp, file); } catch (e) { console.log(`park ${new Date().toISOString()} 写不进 ${path.basename(file)}：${e.message}`); }
+}
+// 问小模型「它在等谁」：只对判官判成 waiting、别的条件都过了的候选问，同一次交付只问一次。和自动收工共用 judgeBusy（一次只问一个）、同一个号（smallModelLaunch）。
+// judgeBusy 在第一个 await 之前同步占住，finally 里放开：中途抛错也不会把自动收工的判官永远挡住。
+// 认不出、命令失败：记成 unknown + failAt，隔 JUDGE_RETRY_MS 再问；unknown 不停。
+async function askWaitOn(s) {
+  judgeBusy = true;
+  const at = String(s.resultAt);
+  try {
+    waitOn.set(s.sid, { at, v: 'pending', why: '', failAt: 0, seen: Date.now() });
+    let v = null, err = '';
+    try {
+      const tr = tracks.get(s.sid), text = (tr && tr.st.result) || s.result, j = judged.get(s.sid), owed = j && j.owed;
+      const cmd = process.env.CCBOARD_JUDGE || await findClaude();
+      const L = smallModelLaunch(cmd, waitOnArgs());
+      if (L.error) err = L.error;
+      else {
+        const r = await run(L.argv[0], L.argv.slice(1), { input: judgeInput({ title: s.title, prompt: s.prompt, text, earlier: (owed && owed.tail) || '' }), timeout: 90000 });
+        v = parseWaitOn(r.out); if (!v) err = r.ok ? '答非所问' : '命令失败：' + failReason(r).text;
+      }
+    } catch (e) { err = e.message; }
+    waitOn.set(s.sid, waitOnRecord(at, v, err, Date.now()));   // 答出 unknown 也记 failAt（park.mjs）
+    parkSave(WAITON_FILE, waitOn, (x) => x.v === 'pending');
+    console.log(`park-waiton ${new Date().toISOString()} ${s.sid.slice(0, 8)} ${v ? v.on + ' ' + v.why : 'fail ' + err}`);
+  } finally { judgeBusy = false; }
+}
+// 记录旁边的 subagents / workflows 文件夹 30 分钟内有动静：算后台还在跑。读不了（不是「没有」）也算（拿不准就不停）
+function parkBgDirs(file, sid) {
+  if (!file) return true;
+  for (const sub of ['subagents', 'workflows']) {
+    try { if (Date.now() - fs.statSync(path.join(path.dirname(file), sid, sub)).mtimeMs < 1800000) return true; }
+    catch (e) { if (e.code !== 'ENOENT') return true; }
+  }
+  return false;
+}
+// 有没有活着的窗口订了它的「闲下来通知」（apply() 记在 st.idleSubs：收件人写法 → 时刻）
+function parkSubscribed(s, live) {
+  const now = Date.now(), sock = '/' + s.pid + '.sock';
+  for (const x of live) {
+    if (x.sid === s.sid) continue;
+    const tr = tracks.get(x.sid), subs = tr && tr.st.idleSubs; if (!subs) continue;
+    for (const [to, at] of subs) if (now - at < PARK_SUB_MS && (to === s.regName || to === s.title || to === s.sid || to.endsWith(sock))) return true;
+  }
+  return false;
+}
+let parkBusy = false, parkLast = { at: 0, key: '', logAt: 0, mode: 'off', pressure: null, skip: null, cands: 0, would: [] };
+const parkSeen = new Map();         // sid → 上一次记的结论（kind:code@resultAt）：变了才写一行
+const parkPane = new Map();         // sid → 上一次读窗格的时刻（影子不真停：轮着读）
+async function watchPark() {
+  const cf = parkConf();
+  if (cf.mode === 'off' || parkBusy || !panesAt) return;
+  parkBusy = true;
+  try {
+    const now = Date.now(), live = sessions.slice(), iso = new Date(now).toISOString();
+    for (const [k, x] of waitOn) if (live.some((s) => s.sid === k)) x.seen = now; else if (now - (x.seen || 0) > JUDGED_KEEP_MS) waitOn.delete(k);
+    for (const [k, x] of parkScan) if (live.some((s) => s.sid === k)) x.seen = now; else if (now - (x.seen || 0) > JUDGED_KEEP_MS) parkScan.delete(k);
+    let orgN = null, orgBad = false, stand = null;
+    const seat = (sid) => { if (!orgN) { try { orgN = orgView().nodes || {}; } catch { orgBad = true; orgN = {}; } } const x = orgN[sid]; return x && ['chief', 'lead', 'head'].includes(x.role) ? x.role : null; };
+    const kids = new Map(); for (const x of live) { const by = spawnedBy(x.tmux); if (by && by !== x.sid) kids.set(by, (kids.get(by) || 0) + 1); }
+    const chief = chiefNow().sid, kw = kwConf(), kwSids = new Set(kw.on ? kw.sids : []);
+    const r = await parkRound({
+      mode: cf.mode, now, sessions: live, lastPane: parkPane, deadline: now + PARK_ROUND_MS,
+      pressure: () => readVmPressure(),
+      skip: () => {
+        if (!judgeOn()) return 'judge-off';
+        if (smallModelWaits()) return 'accounts-loading';
+        if (spawnsBad) return 'spawns-bad';
+        if (!standingOn()) return 'standing-unset';                      // C5：常设岗位名单没配，认不出谁是常设的，整轮不判
+        stand = standingNow(); if (!stand.ok) return 'standing-bad';
+        seat(''); if (orgBad) return 'org-bad';
+        return null;
+      },
+      ctx: (s) => {
+        const tr = tracks.get(s.sid), st = tr && tr.st, a = autoArmed.get(s.sid), tap = readTap(s.sid);
+        let peerAt = st && st.sentAt || 0; if (st && st.peers) for (const p of st.peers.values()) if (p.last > peerAt) peerAt = p.last;
+        return {
+          now, tmux: !!s.tmux, watching: now - uiFocusAt < 6000, snoozed: !!snoozes[s.sid], seat: seat(s.sid), chief: s.sid === chief,
+          standing: stand && stand.ok ? standingRole(s.sid, stand) : null, keepWarm: kwSids.has(s.sid), kids: kids.get(s.sid) || 0,
+          autoArmed: !!(a && a.at === String(s.resultAt)), subscribed: parkSubscribed(s, live), relayPending: relayQ.pendingFor(s.sid), peerAt,
+          account: tap && typeof tap.account === 'string' && tap.account ? tap.account : null, cwdOk: !!s.cwd && fs.existsSync(s.cwd),
+          bgDirs: parkBgDirs(tr && tr.file, s.sid), judged: judged.get(s.sid) || null, waitOn: waitOn.get(s.sid) || null,
+          waitingPeerOn: cf.peer, retryMs: JUDGE_RETRY_MS, timers: undefined,
+        };
+      },
+      scan: async (s, deadline) => { const tr = tracks.get(s.sid); const x = await scanTimers(tr && tr.file, parkScan.get(s.sid), { now: Date.now(), deadline }); if (x.st) parkScan.set(s.sid, { ...x.st, seen: Date.now() }); return x.state; },
+      canAsk: () => !judgeBusy,
+      askWaitOn: (s) => { askWaitOn(s).catch((e) => console.log(`park-waiton ${new Date().toISOString()} ${s.sid.slice(0, 8)} 出错：${e && e.message}`)); },
+      pane: async (s) => {
+        const cap = await tmuxFor(s.tmux, ['capture-pane', '-e', '-p', '-t', s.tmux]);
+        const pg = await tmuxFor(s.tmux, ['list-panes', '-s', '-t', s.tmux, '-F', 'P #{pane_in_mode}', ';', 'list-clients', '-t', s.tmux, '-F', 'C #{client_activity}']);
+        return { ok: cap.ok && pg.ok, out: pg.out, box: cap.ok ? promptEmpty(cap.out) : null };
+      },
+    });
+    parkSave(PARK_SCAN_FILE, parkScan);
+    const rk = `${r.pressure}|${r.skip}|${r.cands}|${r.would.length}`;
+    if (rk !== parkLast.key || now - parkLast.logAt >= 600000) { parkLast.logAt = now; console.log(`park-round ${iso} pressure=${r.pressure} cands=${r.cands} would=${r.would.length} mode=${r.mode}${r.skip ? ' skip=' + r.skip : ''}`); }
+    const note = (s, kind, code, why) => { const k = kind + ':' + code + '@' + s.resultAt; if (parkSeen.get(s.sid) === k) return; parkSeen.set(s.sid, k); console.log(`park-shadow ${iso} ${kind} ${s.sid.slice(0, 8)} ${code} ${why}`); };
+    for (const w of r.would) { const j = judged.get(w.s.sid), wo = waitOn.get(w.s.sid); note(w.s, 'would', 'ok', `quiet=${(w.quiet / 3600000).toFixed(1)}h need=${w.s.digest.need} verdict=${j && j.v && j.v.verdict || '-'} on=${wo && j && j.v && j.v.verdict === 'waiting' ? wo.v : '-'}`); }
+    for (const h of r.holds) if (h.hold !== 'later') note(h.s, 'hold', h.hold, h.why);
+    for (const m of [parkSeen, parkPane]) for (const k of m.keys()) if (!live.some((s) => s.sid === k)) m.delete(k);
+    parkLast = { at: now, key: rk, logAt: parkLast.logAt, mode: r.mode, pressure: r.pressure, skip: r.skip, cands: r.cands, would: r.would.map((w) => w.s.sid.slice(0, 8)) };
+  } finally { parkBusy = false; }
+}
+async function parkLoop() {
+  try { await watchPark(); } catch (e) { console.error('park', e); }
+  setTimeout(parkLoop, PARK_TICK_MS).unref();
+}
+// /api/state 的 park 字段：本机界面和脚本用；手机端口不给
+const parkView = () => ({ mode: parkConf().mode, at: parkLast.at, pressure: parkLast.pressure, skip: parkLast.skip, cands: parkLast.cands, would: parkLast.would });
+// park:end
 async function slowLoop() {
   try { await refreshTerms(); } catch {}
-  try { await refreshPanes(); await resolvePanes(); pending = await pendingLaunches(); await refreshWaitScreens(); } catch {}
+  try { await refreshPanes(); await resolvePanes(); await refreshPending(); await refreshWaitScreens(); await refreshWaitAsks(); } catch {}
+  try { watchRecords(); } catch {}
+  pokeState();
   noteRoles(orgSafe());                             // 界面没开着时也记着各窗口的职级：一起退出时按它排接回的先后
   setTimeout(slowLoop, 4000);
 }
@@ -4078,21 +5785,256 @@ async function suggestLoop() {
   try { await refreshSuggest(); } catch {}
   try { watchAuto(); } catch (e) { console.error('auto', e); }      // 读完屏幕马上看要不要自动续跑：灰字是它唯一的输入
   try { await watchKeepWarm(); } catch (e) { console.error('kw', e); }   // 总管空闲快到 1 小时：打一句续上缓存
+  try { await watchRelay(); } catch (e) { console.error('relay', e); }   // 别的窗口转来的话：对方空下来、输入框空着才打进去
   setTimeout(suggestLoop, SUGGEST_MS);
 }
 // 各订阅的周额度。Codex 只在 config.json 的 codex 打开时读（和「交给谁」同一个开关）；Claude 永远读，没人取数就是空数组。
 // 顶栏写号的名字，和「新任务」的账号下拉同一个来源：config.json 的 accounts。没登记的 id 原样写；没标号的条目 name 是 null
 const limitName = (id) => (id ? (CONFIG.accounts.find((a) => a.id === id) || { name: id }).name : null);
 // Gemini 是 API 预付余额的估算（limits.mjs 的 geminiLimits）：没有锚点文件就是 null，顶栏不画。单独 try：它坏了不连累 Claude / Codex 那几格
-let LIMITS = { claude: [], codex: null, gemini: null, pin: limitPins([], { pin: CONFIG.limitsPin }) };      // pin：顶栏额度收起时钉住哪几条（limits.mjs 的 limitPins）
+let LIMITS_SEEN = null;   // accountAuto 开着时：取数文件里有过周读数的号（过没过期都算），见 pickAcctAuto 的 seen
+let LIMITS = { claude: [], codex: null, gemini: null, agy: null, anthropic: null, aigw: null, droid: null, pin: limitPins([], { pin: CONFIG.limitsPin }) };      // pin：顶栏额度收起时钉住哪几条（limits.mjs 的 limitPins）
+// 开了但一次都没读到（没开过 Antigravity 窗口 / 没有 Factory key 也没有锚点）：照样给一格，界面写「—」并在提示里说怎么接上，不让这一格整个不见
+const NO_READING = (id, provider) => ({ id, provider, account: null, plan: null, at: null, windows: [], none: true });
+// ── 每天用量（顶栏「用量」）──────────────────────────────────────────────
+// 几十 GB 的对话记录不能在服务进程里同步读：起一个低优先级子进程（nice 10）跑 usage.mjs scan，它只读新写的部分、把小计写进 USAGE_FILE；
+// 这里只读那份小文件出报告。界面打开弹层才会来问，问到了才起扫描；扫描中间也会落盘（报告里 meta.scanning 带进度）。
+let usageProc = null, usageStarted = 0, usageEnded = 0, usageErr = '', usageMem = { mtime: 0, size: 0, cache: null };
+function usageKick() {
+  if (usageProc || Date.now() - usageEnded < USAGE_MIN_MS) return;
+  usageStarted = Date.now(); usageErr = '';
+  let child;
+  try {
+    child = spawn('/usr/bin/nice', ['-n', '10', process.execPath, path.join(DIR, 'usage.mjs'), 'scan', '--root', PROJ_DIR, ...(CONFIG.codex ? ['--codex', path.join(CODEX_HOME, 'sessions')] : ['--no-codex']), '--cache', USAGE_FILE], { stdio: ['ignore', 'ignore', 'pipe'] });   // Codex 没打开就连它的记录目录也不读（和别处一致）
+  } catch (e) { usageErr = String(e.message).slice(0, 120); usageEnded = Date.now(); return; }
+  usageProc = child; let err = '';
+  child.stderr.on('data', (d) => { if (err.length < 400) err += d; });
+  const killer = setTimeout(() => { try { child.kill('SIGTERM'); } catch {} }, USAGE_KILL_MS); killer.unref();
+  const done = (why) => { clearTimeout(killer); if (usageProc === child) { usageProc = null; usageEnded = Date.now(); if (why) usageErr = why; } };
+  child.on('error', (e) => done(String(e.message).slice(0, 120)));
+  child.on('close', (code, sig) => done(code === 0 ? '' : `scan exited ${sig || code}: ${err.replace(/\s+/g, ' ').slice(0, 160)}`));   // close 而不是 exit：等 stderr 读完，报错文字才不缺一截
+}
+function usageView(days) {
+  let c = null;
+  try { const st = fs.statSync(USAGE_FILE); if (usageMem.cache && usageMem.mtime === st.mtimeMs && usageMem.size === st.size) c = usageMem.cache; else { c = loadCache(USAGE_FILE); usageMem = { mtime: st.mtimeMs, size: st.size, cache: c }; } } catch { c = loadCache('/nonexistent'); }
+  const cc = CONFIG.codex ? c : { ...c, codex: {} };                           // Codex 没打开：缓存里以前读过的 Codex 数也不显示
+  const r = buildReport(cc, { days });
+  r.meta.running = !!usageProc; r.meta.error = usageErr || null; r.meta.now = Date.now();
+  // 「还剩多少等值额度」：额度窗口的已用百分比（和顶栏同一份读数）÷ 窗口里花的等值美元。读不出来不影响上面的用量
+  try { const now = Date.now(), cx = CONFIG.codex ? codexLimits(CODEX_HOME, now) : null; r.remain = buildRemain(cc, { now, taps: readTapFiles(LIMITS_DIR), claude: claudeLimits(LIMITS_DIR, now), codex: cx, name: limitName }); }
+  catch (e) { r.remain = null; console.error('usage remain', e); }
+  return r;
+}
+
+// 每次 usageView 都新建报告。只改这次远程应答，不动扫描缓存。
+// 子进程的 stderr 可能包含绝对路径。型号和账号显示名来自记录和配置，不能假定一定是短名。
+function usageRemote(r) {
+  const label = (s) => /[\\/]/.test(s) ? '…' : s;
+  if (r.meta.error) r.meta.error = 'scan failed';
+  r.meta.estModels = r.meta.estModels.map(label);
+  for (const m of [...r.models, ...r.codexModels]) m.model = label(m.model);
+  for (const e of r.remain?.entries || []) e.name = label(e.name);
+  for (const [model, tokens] of Object.entries(r.unpriced)) {
+    if (label(model) === model) continue;
+    delete r.unpriced[model];
+    r.unpriced['…'] = (r.unpriced['…'] || 0) + tokens;
+  }
+  return r;
+}
+
+// ── 作品（顶栏「作品」，12/5 Khalil 提、v2 比稿，12/14 上）────────────────────────
+// 和用量同一个路子：起一个 nice 10 的子进程跑 works.mjs scan（只读新写的记录、做缩略图、给 scratchpad 里的留一份），这里只读它写的 works/index.json。
+// 打开「作品」时问一次；没人打开也每 20 分钟扫一次（scratchpad 窗口一收就没了，晚了留不住）。
+let worksProc = null, worksEnded = 0, worksErr = '', worksMem = { mtime: 0, size: 0, cache: null };
+function worksKick() {
+  if (!WORKS_SCAN || worksProc || Date.now() - worksEnded < WORKS_MIN_MS) return;
+  worksErr = '';
+  let child;
+  try { child = spawn('/usr/bin/nice', ['-n', '10', process.execPath, path.join(DIR, 'works.mjs'), 'scan', '--root', PROJ_DIR, '--out', WORKS_DIR, '--home', HOME, '--budget-ms', '120000', ...(READONLY ? ['--keep-mb', '0'] : [])], { stdio: ['ignore', 'ignore', 'pipe'] }); }
+  catch (e) { worksErr = String(e.message).slice(0, 120); worksEnded = Date.now(); return; }
+  worksProc = child; let err = '';
+  child.stderr.on('data', (d) => { if (err.length < 400) err += d; });
+  const killer = setTimeout(() => { try { child.kill('SIGTERM'); } catch {} }, WORKS_KILL_MS); killer.unref();
+  const done = (why) => { clearTimeout(killer); if (worksProc === child) { worksProc = null; worksEnded = Date.now(); if (why) worksErr = why; } };
+  child.on('error', (e) => done(String(e.message).slice(0, 120)));
+  child.on('close', (code, sig) => done(code === 0 ? '' : `scan exited ${sig || code}: ${err.replace(/\s+/g, ' ').slice(0, 160)}`));
+}
+const NAME_ONLY = /^[\w.-]{1,40}$/;   // 「win-79」「demo-car」这种只是窗口名，不当任务名
+// 一个任务（一个窗口）叫什么、属于哪个项目：墙上的用墙上的标题和分组；归档里的用归档时记的；都没有的用记录里的第一句，项目按收进来的作品放在哪个文件夹 + 开在哪认
+function worksWho(sid, st, paths) {
+  const s = sessions.find((x) => x.sid === sid);
+  if (s) return { title: plainTitle(s.title, firstPromptOf(sid)), name: s.regName || '', project: s.project, live: true };
+  const a = Object.hasOwn(archive.items, sid) ? archive.items[sid] : null;
+  const pick = (...xs) => xs.find((t) => typeof t === 'string' && t.trim() && !NAME_ONLY.test(t.trim())) || '';
+  const title = pick(a && a.title, a && a.firstPrompt, st.first, st.firstTry, a && a.prompt);
+  const files = new Map(); for (const p of paths || []) noteTool(files, p);
+  const project = classify(files, { title, prompt: (a && a.prompt) || st.first || '', cwd: (a && a.cwd) || st.cwd || '', home: HOME });
+  return { title: title.slice(0, 80), name: (a && a.name) || st.name || '', project };
+}
+function worksData() {
+  let c = null;
+  const idx = path.join(WORKS_DIR, 'index.json');
+  try { const st = fs.statSync(idx); if (worksMem.cache && worksMem.mtime === st.mtimeMs && worksMem.size === st.size) c = worksMem.cache; else { c = loadWorks(idx); worksMem = { mtime: st.mtimeMs, size: st.size, cache: c }; } } catch { c = loadWorks('/nonexistent'); }
+  // 拼一次不碰文件系统（原件在不在由扫描写进索引），但每个任务要认一次项目：索引没变就 10 秒内复用，弹层轮询不每次都重算
+  if (!worksMem.view || worksMem.view.c !== c || Date.now() - worksMem.view.at > 10000) worksMem.view = { c, at: Date.now(), r: worksView(c, { out: WORKS_DIR, who: worksWho, main: CONFIG.works ? CONFIG.works.main : null, also: CONFIG.works ? CONFIG.works.also : null }) };
+  return { ...worksMem.view.r, running: !!worksProc, error: worksErr || null, now: Date.now() };
+}
+// ── 手机「作品」（12/16）：远程那份不带本机路径；原件按作品 id 取钥匙网址 ──
+// 远程的 /api/works：每一项去掉 v（本机路径），原件不在了写 gone: true；kept / ch 照旧。手机按 id 要原件（POST /api/remote/work），用不着路径，
+// 也省流量（真数据 7 千多项，路径占大半）。手机带 s=<上次的 scannedAt>：索引没换过就只回 { same: true, …状态 }，不重发整份
+function worksRemote(r, s) {
+  const error = r.error ? String(r.error).split(HOME_REAL).join('~').split(HOME).join('~') : r.error;   // 扫描出错那句话带 stderr（对话记录路径、堆栈）：主目录换成 ~ 再给手机
+  const head = { scannedAt: r.scannedAt, pending: r.pending, scanning: r.scanning, running: r.running, error, now: r.now };
+  if (s && Number(s) === r.scannedAt && r.scannedAt > 0) return { same: true, ...head };
+  // 不给看的那几项（remoteNo）不让手机去要缩略图；名字和网页标题也不给链接指去的目标那份（12/16 Astra 复审第 7 条）：ti 不带，n 换成交付里写出来的名字（wn），
+  // 不知道写的是什么的（旧索引没核过的 uv、上一版扫的没有 wn 的）给空名字。能看的那几项照旧；wn 只在这里用，不发给手机
+  // g、s（12/24）：归哪类一律用手机那份（rg，和本机不一样时才有；同一个窗口里能看的那几件也会带出链接指去的项目），不给看的不说和哪张叠在一起；能看的那几项的摞号换成这一摞里头一个能看的 id，不指到不给看的那张
+  const lead = new Map(); for (const w of r.works) for (const m of w.media) if (!remoteNo(m) && !lead.has(m.s || m.id)) lead.set(m.s || m.id, m.id);
+  const pub = ({ s: sk, rg, ...x }) => { const m = rg ? { ...x, g: rg } : x; if (remoteNo(m)) return m; const h = lead.get(sk || m.id); return h === m.id ? m : { ...m, s: h }; };
+  // f（12/28 Codex 审 3）：是不是同一个文件。远程没有路径，界面原来拿文件名猜，两个文件夹里各有一张 home.png 时就丢掉一张。一个文件一个从 1 起的号，只在这份应答里算数，看不出路径；不给看的、原件没了的不带
+  const nos = new Map(), no = (m) => { if (!m.v || remoteNo(m)) return m; if (!nos.has(m.v)) nos.set(m.v, nos.size + 1); return { ...m, f: nos.get(m.v) }; };
+  const works = r.works.map((w) => ({ ...w, media: w.media.map(no) })).map((w) => ({ ...w, media: w.media.map(({ v, ...m }) => (v ? m : { ...m, gone: true })).map((m) => (remoteNo(m) ? { ...m, t: false } : m)).map(pub)
+    .map(({ ti, wn, ...m }) => (remoteNo(m) ? { ...m, n: wn || '' } : { ...m, ...(ti ? { ti } : {}) })) }));
+  // 任务所属项目用只拿直接写的那几项认的那份（rproject，见 works.mjs worksView）：ln、uv 那几项的目标会带出目标的文件名或项目文件夹名（12/16 Astra 三轮复审第 3 条）
+  const tasks = r.tasks.map(({ rproject, ...t }) => (rproject ? { ...t, project: rproject } : t));
+  return { ...(r.groups ? { groups: r.groups } : {}), tasks, works, ...head };
+}
+// 作品 id → 这一项（作品索引里 120 天内的交付写到过的；同一个文件被几次交付写到时取最新那次的样子）。跟着 worksData 的 10 秒缓存走
+function workById(id) {
+  worksData();
+  const v = worksMem.view; if (!v || !v.r) return null;
+  if (!v.byId) { v.byId = new Map(); for (const w of v.r.works) for (const m of w.media) if (!v.byId.has(m.id) || (remoteNo(v.byId.get(m.id)) && !remoteNo(m))) v.byId.set(m.id, m); }   // 同一个文件好几次交付都写到：有一次是直接写的（不是链接）就用那一项
+  return v.byId.get(id) || null;
+}
+const WORK_ID = /^[0-9a-f]{20}$/;
+// 留的副本该在的真身（12/16 Astra 审 3）：<作品目录的真身>/keep/<这个作品 id>/<名字>，名字不以点开头、只有一层（同 works.mjs 的 keepRel）。
+// keep 本身被换成链接、kp 多一层、换成别的作品的 id、点开头的，真身都对不上 → 回 ''
+function keepReal(id, v) {
+  const seg = path.relative(path.join(WORKS_DIR, 'keep'), v).split(path.sep);
+  if (seg.length !== 2 || seg[0] !== id || !seg[1] || seg[1].startsWith('.')) return '';
+  try { return path.join(canon(WORKS_DIR), 'keep', id, seg[1]); } catch { return ''; }
+}
+// 按核过的身份读（12/16 Astra 审 2，缩略图用）：同钥匙网址的 rpOpen（不跟链接、不等管道、dev+ino 要和解析时一样），缩略图超过 2 MB 不读。
+// 拦得住「事先换好的」链接；核完到打开之间上一层被来回换的竞态没拦（同 rpFile 记着的那条）
+const THUMB_MAX = 2 * 1024 * 1024;
+function readSame(x) {
+  const o = rpOpen(x.real, x.id); if (!o) throw new Error('changed');
+  try {
+    if (o.size > THUMB_MAX) throw new Error('too big');
+    const buf = Buffer.alloc(o.size); let n = 0;           // 按核过的大小读：核完以后同一个文件被写大也不多读（12/16 第二次复审）
+    while (n < o.size) { const r = fs.readSync(o.fd, buf, n, o.size - n, n); if (!r) break; n += r; }
+    return buf.subarray(0, n);
+  }
+  finally { fs.closeSync(o.fd); }
+}
+// 作品这一项手机能不能看（12/16 Astra 审 2）：交付里写的那一级本身是链接（ln，扫描时记的 lk）不给，和远程预览「写到的是链接，指去的地方不算写到」一样；
+// 旧索引收的、没核过的（uv）也不给——宁可先拦，扫描补核（works.mjs）以后自己放开。回 '' = 能看
+// 12/16 方案甲：证明不了是新交付的（记录被重写、截短、换了文件以后扫到的，旧索引迁移时证明不了的；works.mjs 记 nv）worksView 也标 uv，同样拦
+const remoteNo = (m) => (m.ln ? 'link' : m.uv ? 'unverified' : '');
+// 一个作品 id → 能不能给手机看原件。规矩同远程预览（rpFile）：只解析一次（rpResolve），这一级本身是链接不给，主目录以下有点开头的段不给，要真是文件；
+// 原件不在了、改过又没留的照作品页看到的那份（v）给。留的副本只认 works/keep/<这个作品 id>/<一个不以点开头的名字>（keepReal）。
+// 12/16 Astra 审 1：原件的真身要和扫描收的那条（v，扫描时就是真身）一字不差——上级哪一层事先换成了链接，最后一级不是链接也拦得住。
+// 已知会误拦：上层目录只改了大小写（扫描核 o 不分大小写、v 还是旧写法），要等这次交付过了 120 天；硬链接不查（同一个用户拷一份效果一样）
+function workFile(id) {
+  const m = workById(id); if (!m) return { why: 'not-in-works' };
+  if (remoteNo(m)) return { why: remoteNo(m) };                     // 交付里写的那一级是链接、或旧索引没核过：原件和留的副本都不给（12/16 Astra 审 2）
+  if (!m.v) return { why: 'missing' };
+  const x = rpResolve(m.v);
+  if (!x.real) return { why: 'missing' };
+  if (x.link) return { why: 'link' };
+  if (m.kept) { if (x.real !== keepReal(id, m.v)) return { why: 'not-in-works' }; }
+  else if (x.real !== m.v) return { why: 'link' };
+  else if (hiddenPath(x.real, HOME_REAL)) return { why: 'hidden' };
+  if (!x.st.isFile()) return { why: 'no-preview' };
+  const kind = kindOf(path.extname(x.real).slice(1));
+  if (kind !== 'image' && kind !== 'video' && kind !== 'page') return { why: 'no-preview' };
+  return { real: x.real, id: x.id, v: rpVer(x.st), name: path.basename(x.real), kind };
+}
+if (!SANDBOX && !READONLY) { setTimeout(worksKick, 90000).unref(); setInterval(worksKick, WORKS_EVERY_MS).unref(); }
+
 function limitsLoop() {
-  try { const now = Date.now(), claude = claudeLimits(LIMITS_DIR, now).map((e) => ({ ...e, name: limitName(e.account) })); LIMITS = { claude, codex: CONFIG.codex ? codexLimits(CODEX_HOME, now) : null, gemini: LIMITS.gemini, pin: limitPins(claude, { pin: CONFIG.limitsPin, defaultAccount: CONFIG.defaultAccount }) }; } catch (e) { console.error('limits', e); }
+  try { const now = Date.now(), claude = claudeLimits(LIMITS_DIR, now, { keep: CONFIG.accounts.map((a) => a.id), order: CONFIG.accountAuto ? CONFIG.accountAuto.order : [] }).map((e) => ({ ...e, name: limitName(e.account) })); LIMITS = { claude, codex: CONFIG.codex ? codexLimits(CODEX_HOME, now) : null, gemini: LIMITS.gemini, agy: LIMITS.agy, anthropic: LIMITS.anthropic, aigw: LIMITS.aigw, droid: LIMITS.droid, pin: limitPins(claude, { pin: CONFIG.limitsPin, defaultAccount: CONFIG.defaultAccount }) }; } catch (e) { console.error('limits', e); }
+  try { LIMITS_SEEN = CONFIG.accountAuto ? new Set(claudeLimits(LIMITS_DIR, 0).filter((e) => e.account && e.windows.some((w) => w.key === 'week')).map((e) => e.account)) : null; } catch (e) { console.error('limits seen', e); LIMITS_SEEN = null; }   // now 传 0：过期的窗口也留着（Droid 审第 1 条）
   try { LIMITS.gemini = geminiLimits(LIMITS_DIR, Date.now(), { ledgers: CONFIG.geminiLedgers }); } catch (e) { console.error('limits gemini', e); LIMITS.gemini = null; }
+  // 11/28 三格：各自一个 try，一格坏了不连累别的格
+  try { LIMITS.agy = CONFIG.antigravity ? agyLimits(AGY_DIR, Date.now(), { keep: agyKeepFile(LIMITS_DIR), write: !READONLY }) || NO_READING('agy', 'antigravity') : null; } catch (e) { console.error('limits agy', e); LIMITS.agy = null; }   // Antigravity 订阅：读 agy 窗口的状态栏取数文件；窗口关了读另存的最后一份
+  try { LIMITS.anthropic = anthropicLimits(LIMITS_DIR, Date.now(), { ledgers: CONFIG.anthropicLedgers }); } catch (e) { console.error('limits anthropic', e); LIMITS.anthropic = null; }   // Claude Console 预付余额：没有锚点文件就是 null
+  try { LIMITS.aigw = aigwLimits(LIMITS_DIR); } catch (e) { console.error('limits aigw', e); LIMITS.aigw = null; }   // aigw 网关的额度（12/17）：aigw-usage.json 由外面的同步脚本写，没有就是 null
+  // Factory Droid：有 API key 读到过真额度（droidApiLoop）就用它（5 小时 / 周 / 月三个窗口）；没有就退回本机 credits 的估算（锚点 droid-credits.json）。api 是最近一次问接口的结果，界面提示里照实说
+  try {
+    const now = Date.now();
+    LIMITS.droid = CONFIG.droid ? (DROID_API && droidApiLimits(DROID_API.slim, DROID_API.at, now)) || droidLimits(LIMITS_DIR, path.join(DROID_HOME, 'sessions'), now) || NO_READING('droid', 'droid') : null;
+    if (LIMITS.droid) LIMITS.droid.api = DROID_API_STATE;
+  } catch (e) { console.error('limits droid', e); LIMITS.droid = null; }
   setTimeout(limitsLoop, LIMITS_MS);
 }
+// Factory Droid 的真额度（11/28）：Droid 的 /limits 读的是 GET <api>/api/billing/limits，
+// 拿他自己建的 Factory API key（钥匙串 ccboard-factory-key，Bearer）问，5 分钟一次。没有 key 就不联网。回复只留百分比和截止时间（slimDroidApi），存 <数据目录>/limits/droid-api.json，重启后先用它。
+// 试验场不碰真钥匙串和真接口：key 从 CCBOARD_FACTORY_KEY、地址从 CCBOARD_FACTORY_API 来。
+const FACTORY_API = (SANDBOX && process.env.CCBOARD_FACTORY_API) || 'https://api.factory.ai';
+const DROID_API_MS = (SANDBOX && Number(process.env.CCBOARD_DROID_API_MS)) || 5 * 60000;
+const DROID_API_FILE = path.join(LIMITS_DIR, 'droid-api.json');
+let DROID_API = (() => { try { const d = JSON.parse(fs.readFileSync(DROID_API_FILE, 'utf8')); return d && Number.isFinite(d.at) && d.slim ? d : null; } catch { return null; } })();
+let DROID_API_STATE = '';            // '' 还没问过；ok / nokey（钥匙串里没有）/ key-timeout（读钥匙串超时）/ http <码> / net（含遇到跳转）/ format
+// 读钥匙串：5 秒 SIGTERM，7 秒还没退就 SIGKILL；不管它退没退，最晚 8 秒一定回 ''（当没有 key），keyTimedOut 记下是超时不是没有。
+// 同一时间最多一个 security：上一个还没退（连 SIGKILL 都没收掉）就不再起新的，这一轮也算超时。
+let keyChild = null, keyTimedOut = false;
+function factoryKey() {
+  keyTimedOut = false;
+  if (SANDBOX) return Promise.resolve(process.env.CCBOARD_FACTORY_KEY || '');
+  if (keyChild) { keyTimedOut = true; return Promise.resolve(''); }
+  return new Promise((res) => {
+    let done = false, kill = null, cap = null, child = null;
+    const finish = (v, slow) => { if (done) return; done = true; clearTimeout(cap); if (slow) keyTimedOut = true; res(v); };
+    const gone = () => { clearTimeout(kill); if (keyChild === child) keyChild = null; };
+    try {
+      child = execFile('/usr/bin/security', ['find-generic-password', '-s', 'ccboard-factory-key', '-w'], { timeout: 5000, killSignal: 'SIGTERM' },
+        (err, out) => finish(err ? '' : String(out).trim(), !!(err && (err.killed || err.signal))));
+    } catch { finish(''); return; }
+    keyChild = child;
+    child.on('exit', gone); child.on('error', gone);
+    kill = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) try { child.kill('SIGKILL'); } catch {} }, 7000);
+    cap = setTimeout(() => finish('', true), 8000);
+  });
+}
+async function droidApiLoop() {
+  if (CONFIG.droid) {
+    let st = '', shape = '';
+    try {
+      const key = await factoryKey();
+      if (!key) st = keyTimedOut ? 'key-timeout' : 'nokey';
+      else {
+        const r = await fetch(FACTORY_API + '/api/billing/limits', { headers: { Authorization: 'Bearer ' + key, Accept: 'application/json' }, redirect: 'error', signal: AbortSignal.timeout(15000) });   // 带 Bearer 的请求不跟跳转：跳到别处会把 key 一起带过去；跳转让 fetch 抛错，记成 net
+        if (!r.ok) st = 'http ' + r.status;
+        else {
+          const j = await r.json(), slim = slimDroidApi(j);
+          if (!slim) { st = 'format'; const k = shapeKeys(j); shape = k ? ' ' + k : ''; }   // 只记键名（清过、截过），不记值：认不出格式时看得出要改哪
+          else { st = 'ok'; DROID_API = { at: Date.now(), slim }; if (!READONLY) try { fs.writeFileSync(DROID_API_FILE, JSON.stringify(DROID_API), { mode: 0o600 }); } catch {} }
+        }
+      }
+    } catch { st = 'net'; }
+    if (st !== DROID_API_STATE) console.log(`droid-limits ${new Date().toISOString()} ${st}${shape}`);
+    DROID_API_STATE = st;
+  }
+  setTimeout(droidApiLoop, DROID_API_MS);
+}
 function fastLoop() {
-  try { scanSessions(); } catch (e) { console.error('scan', e); }
+  try { scanSessions(); autoResumeTick(); } catch (e) { console.error('scan', e); }
   setTimeout(fastLoop, 1200);
+}
+// 记录和登记一有写入就提前扫一遍（不等 1.2 秒那一拍），只在有界面挂着长轮询时才提前：没人看就照旧 1.2 秒。
+// 节流在 scanSessions()（和别处的扫描共用 SCAN_GAP_MS）；至少等 20 毫秒，一口气写好几行的并成一次。只看 Claude 的登记和记录（~/.claude/sessions、~/.claude/projects）；Codex / Droid / Antigravity 照旧等那一拍
+const recWatch = new Map();
+function scanSoon() { if (waiters.size) scanSessions(20); }
+function watchRecords() {
+  for (const [dir, recursive] of [[SESS_DIR, false], [PROJ_DIR, true]]) {
+    if (recWatch.has(dir)) continue;
+    try {
+      const w = fs.watch(dir, { recursive, persistent: false }, scanSoon);
+      w.on('error', () => { try { w.close(); } catch {} recWatch.delete(dir); });   // 文件夹被删了之类：下一次 slowLoop 再装
+      recWatch.set(dir, w);
+    } catch {}                                                        // 还没有这个文件夹（新机器）：slowLoop 每拍再试
+  }
 }
 
 // ───────────── HTTP ─────────────
@@ -4131,9 +6073,25 @@ function readBody(req, max = 400000, soft = false) {
 const ST_BOOT = crypto.randomBytes(4).toString('hex');
 const ST_KEEP = new Set(['now', 'sessions', 'notices', 'peek']);     // 每次都给，或者另算
 const ST_GONE_MAX = Number(process.env.CCBOARD_STATE_GONE_MAX) || 500;   // 不见了的名单最多记这么多；更早的忘掉，拿着更早版本号来的回整份（测试调小）
-const stSess = new Map(), stGlob = new Map(), stGone = new Map();   // sid → { j, at }；字段名 → { j, at }；sid → 不见了的那一次
-let stSeq = 0, stFloor = 0;
-function stateSince(out, v) {
+// 记账按读的一方分开：本机一份、远程（手机网页）一份。两边的整份本来就不一样（update、remote 只给本机），共用一张表时每被对方算一次就翻一次，
+// 两边挂着的长轮询互相叫醒、一直空转。序号 stSeq 两份共用，版本号照旧单调；每份记各自的「忘掉的最早一次」（floor）
+const books = [0, 1].map(() => ({ stSess: new Map(), stGlob: new Map(), stGone: new Map(), floor: 0 }));   // stSess：sid → { j, at }；stGlob：字段名 → { j, at }；stGone：sid → 不见了的那一次
+let stSeq = 0;
+// 总控台用 --name khalil-xx 开窗口，Claude Code 把它记成 custom-title：发给界面的 custom 跟登记名一样时当没有（12/4 Khalil：手机墙满屏 khalil-xx，
+// 54 个窗口里 48 个 custom == regName，手机 0.2.15 的标题链把 custom 当「他起的名字」放第一位）。只改发出去的这份，服务内部（Ghostty 标签对名字）照旧。
+// 开窗口时的第一句话：手机墙标题在「负责什么」（duty）写出来之前用它兜底，比最近一句稳（12/4：最近一句常常只有一两个字）。
+// Claude 的 Track 长记录只读最后 4 MB，看不到开头，所以单独读文件开头（firstprompt.mjs）；别的线 track 里本来就记着第一句。
+// 定了就记住；没定论的（只有图片 / 链接、记录还没写、别的线还没读到第一句）同一个窗口隔 60 秒再看（firstprompt.mjs 的 FirstBook）。
+const firstBook = new FirstBook();
+function firstPromptOf(sid) {
+  const ctr = tracks.get(sid);
+  if (ctr) return ctr.file ? firstBook.get(sid, { file: ctr.file }) : null;
+  const tr = codexTracks.get(sid) || droidTracks.get(sid) || agyTracks.get(sid);
+  return tr ? firstBook.get(sid, { raw: tr.st.firstPrompt || '' }) : null;
+}
+function dropAutoCustom(x) { return x && x.custom && x.custom === x.regName ? { ...x, custom: null } : x; }
+function stateSince(out, v, rem) {
+  const bk = books[rem ? 1 : 0], { stSess, stGlob, stGone } = bk;
   let bumped = false; const at = () => (bumped ? stSeq : (bumped = true, ++stSeq));
   const seen = new Set();
   for (const s of out.sessions) {
@@ -4142,7 +6100,8 @@ function stateSince(out, v) {
     if (!c || c.j !== j) stSess.set(s.sid, { j, at: at() });
   }
   for (const sid of [...stSess.keys()]) if (!seen.has(sid)) { stSess.delete(sid); stGone.set(sid, at()); }
-  while (stGone.size > ST_GONE_MAX) { const [sid, a] = stGone.entries().next().value; stGone.delete(sid); stFloor = Math.max(stFloor, a); }
+  while (stGone.size > ST_GONE_MAX) { const [sid, a] = stGone.entries().next().value; stGone.delete(sid); bk.floor = Math.max(bk.floor, a); }
+  const stFloor = bk.floor;
   const glob = { ids: out.sessions.map((s) => s.sid) };
   for (const k of Object.keys(out)) if (!ST_KEEP.has(k)) glob[k] = out[k];
   for (const k of new Set([...Object.keys(glob), ...stGlob.keys()])) {
@@ -4161,6 +6120,93 @@ function stateSince(out, v) {
   for (const [k, c] of stGlob) if (c.at > base) d[k] = glob[k] ?? null;          // 没了的（或值是 undefined、整份里不出现的）给 null：不给的话界面会留着旧值
   if (out.peek) d.peek = true;
   return d;
+}
+
+// /api/state 的整份（不带 v 的老读法原样回它；带 v 的交给 stateSince）。不在这里清 notices：长轮询挂着时要反复拼，真回出去的那一次才取走
+function stateOut(rem, peek) {
+  const live = new Set(allSessions.filter((x) => x.tmux).map((x) => x.tmux));     // 已经上墙的就不再算「启动中」
+  const lost = Object.values(archive.items).filter((x) => x.lost && x.state === 'archived')
+    .map((x) => ({ sid: x.sid, provider: x.provider, title: x.title, cwd: x.cwd, prompt: x.prompt, ...archiveNames(x), lostAt: x.lostAt, crash: x.crash || null, idle: x.idle === true, project: x.project || classify(null, { title: x.title, prompt: x.prompt, cwd: x.cwd, home: HOME }) }));
+  const out = { now: Date.now(), sessions: sessions.map((x) => withAuto(withSuggest(x))).map(dropAutoCustom).map((x) => { const fp = firstPromptOf(x.sid); return { ...x, title: plainTitle(x.title, fp), firstPrompt: fp }; }), others: otherCount, ghostty: ghosttyOk, pending: pending.filter((x) => !live.has(x.name)).map((x) => ({ ...x, project: classify(null, { prompt: x.prompt, cwd: x.cwd, home: HOME, pin: pinOf(x.name) }) })), home: HOME, notices, providers: providers(),
+    archived: Object.values(archive.items).filter((x) => x.state !== 'restoring' && archShown(x)).length, lost, crash: crashView(), reboot: rebootNote, stallMs: STALL_MS, sandbox: SANDBOX, limits: LIMITS };
+  if (!rem) out.rebootBars = rebootBars(archive.rebootPause, relayQ.items, out.now, relayQ.heldTtlMs);
+  out.sessions = out.sessions.map(withSnooze);                                                       // 先放着带时间：推迟中（没到点、没被叫醒）的会话多一个 snooze
+  const uv = updater && !rem ? updater.view() : null; if (uv) out.update = uv;                                 // 有新版时界面顶栏出「安装 / 下载 X.Y.Z」；没有就不给这个键（老读法字段一个不变，同 remote）；只回变过的读法里没了给 null
+  out.processed = processedView(out.sessions);                                                       // 「审完了」跨设备：本机端口、远程端口都给（见 processedView）
+  if (REMOTE.on && !rem) out.remote = { hosts: REMOTE.hosts, devices: devices.size, port: REMOTE_PORT, ...(remoteDown ? { down: remoteDown } : {}) };      // 本机界面据此显示「手机」按钮；关着时没有这个键，和以前一样
+  out.agyAuto = agyAutoView();                                                                          // 自动开的 Antigravity 窗口：开关、开着几个、上限（按压力分档）、内存压力（lane.py 读它；peek 不 peek 一样）
+  if (!rem) out.park = parkView();                                                                     // 闲窗口停放的影子：模式、最后一轮的压力和会停谁（只给本机；手机端口不给）
+  out.org = orgSafe(); noteRoles(out.org);                                                             // 架构视图：谁归谁管（只读，peek 不 peek 一样）
+  if (peek) out.peek = true;
+  return out;
+}
+
+// ───────────── 推送：/api/state?v=…&wait=<毫秒> 长轮询 ─────────────
+// 带 v 的读法上加 wait：这之后什么都没变就先挂着，有变化（扫描、窗格刷新、POST 之后 pokeState）马上回；挂满 wait 也回一份（now、q 照样更新）。
+// 为什么不用 SSE：EventSource 带不了 x-ccboard / x-ccboard-device 头，口令只能放进网址；长轮询就是原来的 fetch + 原来的 v 增量，鉴权、peek、notices 的规矩一条不改。
+// 回的那一份带 push: 1，界面据此知道服务认 wait（老服务不认，立刻回，界面退回 1.5 / 4 秒定时拉）。
+const WAIT_MAX = 25000;
+function stateDirty(d, peek) {
+  if (d.full || d.changed.length || d.gone.length) return true;
+  if (!peek && d.notices && d.notices.length) return true;            // peek 不取走提示：它要是也算「变了」，挂着的 peek 每次都会立刻回
+  for (const k of Object.keys(d)) if (!['now', 'v', 'base', 'changed', 'gone', 'q', 'notices', 'peek'].includes(k)) return true;
+  return false;
+}
+// 便宜的指纹：每拍扫描完都 pokeState，多数时候什么都没变。先比它，没变就不拼整份（stateOut 里的 orgSafe、读两份设置文件，再给每个挂着的请求 stringify 一遍每个会话）。
+// 会话那一截按扫描出来的数组只算一次（不含 quiet，同 stateSince），另一截是 stateOut 会用到的几样常变的小东西。
+// 指纹盖不到的（设置里的默认模型、架构点名的文件、第一句话的补读）最多晚 FP_MAX_MS；需要通知的 POST 之后（pokeState(true)）和挂满 wait 的那一次不看指纹
+const FP_MAX_MS = 3000;
+let fpSess = null, fpSessJ = '', fpLast = null, fpAt = 0;
+const noQuiet = (k, v) => (k === 'quiet' ? undefined : v);
+function stateFp() {
+  if (fpSess !== sessions) { fpSess = sessions; fpSessJ = JSON.stringify(sessions, noQuiet); }
+  const now = Date.now();
+  return [fpSessJ, JSON.stringify([notices.map((n) => n.id), pending, otherCount, ghosttyOk, Object.values(archive.items).map((x) => x.sid + ':' + x.state + (x.lost ? ':lost' : '')), LIMITS,
+    [...suggests], [...autoJudged], [...autoHold], [...autoArmed].map(([k, a]) => [k, a.at, Math.ceil((a.fireAt - now) / 1000)]), [...processed], snoozes, devices.size, remoteDown, crashView(), updater ? updater.view() : null])];
+}
+function stateFlush(force, full) {
+  const now = Date.now();
+  for (const w of waiters) if (w.focus) uiFocusAt = now;              // 挂着的界面一直看着：和原来每 1.5 秒带一次 f=1 一样。要在指纹早退之前：早退时也得刷新，否则刷新间隔跟着 FP_MAX_MS 走，调大它 uiFocusAt 就会过 6 秒
+  const fp = stateFp();
+  if (!force && !full && fpLast && fp[0] === fpLast[0] && fp[1] === fpLast[1] && Date.now() - fpAt < FP_MAX_MS) return;
+  fpLast = fp; fpAt = Date.now();
+  const built = new Map();                                            // 同一拍里 rem / peek 一样的几个挂着的请求共用一份整份
+  for (const w of [...waiters]) {
+    if (w.rem && !devLive(w.rem)) { waitGone(w); continue; }          // 挂着的时候这台被撤销了：不拼、不回状态（12/16 Astra 审 1）
+    const key = (w.rem ? 'r' : 'l') + (w.peek ? 'p' : '');
+    let out = built.get(key); if (!out) { out = stateOut(w.rem, w.peek); built.set(key, out); }
+    const d = stateSince(out, w.v, w.rem);
+    if (!(force === w || stateDirty(d, w.peek))) continue;
+    waiters.delete(w); clearTimeout(w.t);
+    if (!w.peek) { notices = []; if (out.notices.length) built.set(key, { ...out, notices: [] }); }   // 提示被这一份取走了：同一拍里后面那几份不带 peek 的不再拿（原生窗口和浏览器标签不各弹一次）
+    reply(w.res, 200, { ...d, push: 1 });
+  }
+}
+let pokeFull = false;
+function pokeState(full) {
+  if (!waiters.size) return;
+  if (full === true) pokeFull = true;
+  if (pokeT) return;
+  pokeT = setTimeout(() => { pokeT = null; const f = pokeFull; pokeFull = false; try { stateFlush(null, f); } catch (e) { console.error('push', e); } }, 15);
+}
+// 远程长轮询挂着的那台设备还认不认（12/16 Astra 审 1）：最长挂 25 秒，这中间可能在 Mac 上撤销了它。
+// 撤销时当场结束它挂着的请求（endDeviceWaits）；回状态之前再核一次（stateFlush、stateWait 都过 devLive），和 POST 拿到正文以后再核（审查 M1）同一个意思。
+// 认的是同一个对象：撤销后重新配对的同号设备也不算（同 rpKeyOk）
+const devLive = (rem) => !!(rem && rem.dev) && devices.get(rem.dev.id) === rem.dev;
+function waitGone(w) {
+  waiters.delete(w); clearTimeout(w.t);
+  remoteLog(`deny revoked-in-flight ${w.rem.dev.id} GET /api/state`, 'd:inflight:' + w.rem.dev.id);
+  reply(w.res, 401, { error: 'device', why: 'unknown device' });
+}
+function endDeviceWaits(dev) { let n = 0; for (const w of [...waiters]) if (w.rem && w.rem.dev === dev) { waitGone(w); n++; } return n; }
+function stateWait(req, res, w) {
+  w.res = res;
+  if (w.rem && !devLive(w.rem)) return reply(res, 401, { error: 'device', why: 'unknown device' });
+  const out = stateOut(w.rem, w.peek), d = stateSince(out, w.v, w.rem);
+  if (stateDirty(d, w.peek)) { if (!w.peek) notices = []; return reply(res, 200, { ...d, push: 1 }); }
+  waiters.add(w);
+  w.t = setTimeout(() => { if (waiters.has(w)) try { stateFlush(w); } catch (e) { waiters.delete(w); reply(res, 500, { error: String(e.message || e) }); } }, w.wait);
+  res.on('close', () => { if (waiters.has(w)) { waiters.delete(w); clearTimeout(w.t); } });   // 界面换了一次请求（失焦 / 回到前台）、页面关了：不再往这条连接写
 }
 
 const handle = async (req, res, via) => {
@@ -4188,35 +6234,61 @@ const handle = async (req, res, via) => {
         rem.dev = c.dev; devSeen.set(c.dev.id, Date.now());
       }
     }
-    if (u.pathname === '/health') return reply(res, 200, { ok: true, pid: process.pid, data: DATA, app: 'cc-board', sandbox: SANDBOX, readonly: READONLY });
+    if (u.pathname === '/health') return reply(res, 200, { ok: true, pid: process.pid, data: DATA, app: 'cc-board', sandbox: SANDBOX, readonly: READONLY, waiting: waiters.size });   // waiting：挂着的长轮询有几条（断开的应当马上清掉）
     if (u.pathname === '/') {
       if (u.searchParams.get('k') !== TOKEN) return reply(res, 403, '用 ccboard 命令打开这个页面。', 'text/plain; charset=utf-8');
       const html = fs.readFileSync(path.join(DIR, 'ui.html'), 'utf8').replace('__TOKEN__', TOKEN);
       return reply(res, 200, html, 'text/html; charset=utf-8');
     }
+    if (req.method === 'GET' && u.pathname.startsWith('/wk/')) {                         // 作品的缩略图（<img> 带不了口令头，口令放在网址里，和页面本身 /?k= 一样）；只发 works/thumbs 里按名字规矩生成的那些
+      if (!rem && u.searchParams.get('k') !== TOKEN) return reply(res, 403, { error: 'no token' });   // 手机（12/16）不带口令：上面已经核过这台设备的凭证（App 用请求头带）
+      const name = u.pathname.slice(4);
+      if (!THUMB_RE.test(name)) return reply(res, 404, { error: 'not found' });
+      { const wm = rem && workById(name.slice(0, 20)); if (wm && remoteNo(wm)) { remoteLog(`deny wk ${remoteNo(wm)} ${rem.dev.id}`, 'wk:' + remoteNo(wm)); return reply(res, 404, { error: 'not found' }); } }   // 交付里写的那一级是链接、旧索引没核过：缩略图也是它的内容，不给（12/16 Astra 审 2）
+      if (rem && !workById(name.slice(0, 20))) { remoteLog(`deny wk not-in-works ${rem.dev.id}`, 'wk'); return reply(res, 404, { error: 'not found' }); }   // 手机只拿得到作品索引里还有的（120 天内交付里写到过的）；盘上留着的旧缩略图不给
+      let buf; try {
+        const tf = path.join(WORKS_DIR, 'thumbs', name);
+        if (!rem) buf = fs.readFileSync(tf);
+        else {                                                                          // 手机（12/16 Astra 审 2）：缩略图的真身要就在 <作品目录>/thumbs/ 下面、不是链接，按核过的身份读
+          const x = rpResolve(tf);
+          if (!x.real || x.link || x.real !== path.join(canon(WORKS_DIR), 'thumbs', name)) throw new Error('moved');
+          buf = readSame(x);
+        }
+      } catch (e) {
+        // 手机拿不到时记一行（每分钟最多一行）：thumbs 被挪走再用链接接回来时，手机上缩略图全没了，原来日志里查不到（12/16 第二次复审）
+        if (rem) remoteLog(`deny wk ${e && e.code === 'ENOENT' ? 'missing' : e && e.message === 'moved' ? 'moved-or-link' : 'unreadable'} ${rem.dev.id}`, 'wk:read');
+        return reply(res, 404, { error: 'not found' });
+      }
+      res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' });
+      return res.end(buf);
+    }
     if (!u.pathname.startsWith('/api/')) return reply(res, 404, { error: 'not found' });
     if (!rem && req.headers['x-ccboard'] !== TOKEN) return reply(res, 403, { error: 'no token' });   // 远程的已经在上面核过设备凭证
+    if (req.method === 'POST' && (!rem || rem.dev) && shouldPokeAfterPost(u.pathname)) res.on('finish', () => pokeState(true));   // 已准入的操作完成后立即刷新看板，不改看板的几条只读 POST 除外（route.mjs 的 NO_POKE）
 
     if (req.method === 'GET' && u.pathname === '/api/state') {
-      if (u.searchParams.get('f') === '1' && !rem) uiFocusAt = Date.now();            // 你正看着总控台：停住了由界面提示，不另发系统通知（手机上看着不算）
+      const focus = u.searchParams.get('f') === '1' && !rem;
+      if (focus) uiFocusAt = Date.now();                                             // 你正看着总控台：停住了由界面提示，不另发系统通知（手机上看着不算）
       const peek = u.searchParams.get('peek') === '1' || !!rem;                      // 只看不取：后台守望脚本读状态，提示留给界面弹；手机读也不取走本机界面的提示
-      const live = new Set(allSessions.filter((x) => x.tmux).map((x) => x.tmux));     // 已经上墙的就不再算「启动中」
-      const lost = Object.values(archive.items).filter((x) => x.lost && x.state === 'archived')
-        .map((x) => ({ sid: x.sid, provider: x.provider, title: x.title, cwd: x.cwd, prompt: x.prompt, lostAt: x.lostAt, crash: x.crash || null, idle: x.idle === true, project: x.project || classify(null, { title: x.title, prompt: x.prompt, cwd: x.cwd, home: HOME }) }));
-      const out = { now: Date.now(), sessions: sessions.map((x) => withAuto(withSuggest(x))), others: otherCount, ghostty: ghosttyOk, pending: pending.filter((x) => !live.has(x.name)).map((x) => ({ ...x, project: classify(null, { prompt: x.prompt, cwd: x.cwd, home: HOME, pin: pinOf(x.name) }) })), home: HOME, notices, providers: providers(),
-        archived: Object.values(archive.items).filter((x) => x.state !== 'restoring').length, lost, crash: crashView(), stallMs: STALL_MS, sandbox: SANDBOX, limits: LIMITS };
-      out.sessions = out.sessions.map(withSnooze);                                                       // 先放着带时间：推迟中（没到点、没被叫醒）的会话多一个 snooze
-      const uv = updater && !rem ? updater.view() : null; if (uv) out.update = uv;                                 // 有新版时界面顶栏出「安装 / 下载 X.Y.Z」；没有就不给这个键（老读法字段一个不变，同 remote）；只回变过的读法里没了给 null
-      out.processed = processedView(out.sessions);                                                       // 「审完了」跨设备：本机端口、远程端口都给（见 processedView）
-      if (REMOTE.on && !rem) out.remote = { hosts: REMOTE.hosts, devices: devices.size, port: REMOTE_PORT, ...(remoteDown ? { down: remoteDown } : {}) };      // 本机界面据此显示「手机」按钮；关着时没有这个键，和以前一样
-      out.org = orgSafe(); noteRoles(out.org);                                                             // 架构视图：谁归谁管（只读，peek 不 peek 一样）
-      if (peek) out.peek = true; else notices = [];
-      if (u.searchParams.has('v')) return reply(res, 200, stateSince(out, u.searchParams.get('v')));   // 界面：只回变过的（见 stateSince）
+      const wait = u.searchParams.has('v') && u.searchParams.has('wait') ? Math.min(WAIT_MAX, Math.max(0, Number(u.searchParams.get('wait')) || 0)) : 0;
+      if (wait > 0) return stateWait(req, res, { rem, peek, focus, v: u.searchParams.get('v'), wait });
+      const out = stateOut(rem, peek);
+      if (!peek) notices = [];
+      if (u.searchParams.has('v')) return reply(res, 200, stateSince(out, u.searchParams.get('v'), rem));   // 界面：只回变过的（见 stateSince）
       return reply(res, 200, out);
     }
+    if (req.method === 'GET' && u.pathname === '/api/usage') {                          // 每天用量：本机和已配对的远程设备共用扫描进程和最短间隔
+      usageKick();
+      const report = usageView(Number(u.searchParams.get('days')) || 30);
+      return reply(res, 200, rem ? usageRemote(report) : report);
+    }
+    if (req.method === 'GET' && u.pathname === '/api/works') {                          // 作品：各窗口交付过的图 / 视频 / 网页。手机（12/16）拿不带本机路径的那份（worksRemote）
+      worksKick();
+      return reply(res, 200, rem ? worksRemote(worksData(), u.searchParams.get('s')) : worksData());
+    }
     if (req.method === 'GET' && u.pathname === '/api/archive') {
-      const items = Object.values(archive.items).sort((a, b) => b.archivedAt - a.archivedAt)
-        .map((x) => ({ sid: x.sid, title: x.title, cwd: x.cwd, prompt: x.prompt, resultAt: x.resultAt, archivedAt: x.archivedAt, state: x.state, note: x.note || null, why: x.why || null, auto: x.auto === true }));
+      const items = Object.values(archive.items).filter(archShown).sort((a, b) => b.archivedAt - a.archivedAt)
+        .map((x) => ({ sid: x.sid, title: x.title, cwd: x.cwd, prompt: x.prompt, ...archiveNames(x), resultAt: x.resultAt, archivedAt: x.archivedAt, state: x.state, note: x.note || null, why: x.why || null, auto: x.auto === true }));
       const dropped = (archive.dropped || []).filter((x) => Date.now() - x.at < KEEP_DELETED_DAYS * 86400000);
       return reply(res, 200, { items, dropped, keepDays: KEEP_DELETED_DAYS });
     }
@@ -4243,6 +6315,7 @@ const handle = async (req, res, via) => {
       return reply(res, 200, { ok: true, hosts: REMOTE.hosts, dirty: devDirty, down: remoteDown || null, pairing: pairing && pairing.exp > Date.now() ? { exp: pairing.exp } : null,
         devices: [...devices.values()].sort((a, b) => b.at - a.at).map((d) => ({ id: d.id, name: d.name, login: d.login, at: d.at, seenAt: devSeen.get(d.id) || null })) });
     }
+    if (u.pathname === '/api/relay' || u.pathname.startsWith('/api/relay/')) { const r = await relayApi(req, u, rem); return reply(res, r.code || 200, r.body); }   // 在只读检查之前：只读服务收下、只记 dry 不打字
     if (req.method !== 'POST') return reply(res, 405, { error: 'method' });
     if (READONLY) return reply(res, 403, { ok: false, error: '只读模式，不能改东西' });
     if (u.pathname === '/api/transcribe') {         // 先看够不够格再收正文（11/27 FIX-1 S3 / S4）：忙着就别把几 MB 的 base64 收下来、解码、存盘再说「忙」；声明的长度就超了，也不收
@@ -4308,11 +6381,12 @@ const handle = async (req, res, via) => {
       remoteLog(`pair 出了一个配对码（${Math.round(PAIR_TTL / 1000)} 秒内有效，用一次作废）`);
       return reply(res, 200, { ok: true, url, exp: n.slot.exp, ttl: PAIR_TTL, qr: qrSvg(url) });
     }
-    if (REMOTE.on && !rem && u.pathname === '/api/remote/revoke') {   // 撤销一台设备：从表里删掉，它下一次请求就是 unknown device
+    if (REMOTE.on && !rem && u.pathname === '/api/remote/revoke') {   // 撤销一台设备：从表里删掉，它下一次请求就是 unknown device；挂着的长轮询当场回 401
       if (!fromBoard(req)) return reply(res, 403, { ok: false, error: '只接受总控台自己的页面' });
       const id = String(body.id || ''), d = devices.get(id);
       if (!d) return reply(res, 200, { ok: false, error: '没有这台设备' });
       devices.delete(id); devSeen.delete(id);        // 先从内存删：这一刻起就不认它
+      endDeviceWaits(d);                             // 它挂着的 /api/state 不再等新交付（12/16 Astra 审 1：原来最长 25 秒内还会把新交付推给它）
       const se = saveDevices();
       remoteLog(`revoke ${id} ${d.name} ${d.login}${se ? `（设备表没写进去：${se}，每 ${Math.round(DEV_RETRY_MS / 1000)} 秒重试）` : ''}`);
       if (se) {                                      // 审查 M2 / 复审 N2：别让界面以为撤干净了；旧表挪开，补写之前重启就是空表（宁可全部重配，不让撤掉的回来）
@@ -4322,9 +6396,11 @@ const handle = async (req, res, via) => {
       return reply(res, 200, { ok: true });
     }
     if (u.pathname === '/api/crash') {              // 墙顶横幅：一起退出的那一起「全部接回」（restore）/「停下」（stop）/「先不管」「知道了」（dismiss）
+      if (String(body.action) === 'dismissExpired' && !fromBoard(req)) return reply(res, 403, { ok: false, error: '只接受总控台自己的页面' });
       return reply(res, 200, crashAction(String(body.id || ''), String(body.action || ''), !!req.headers.origin));   // /api/crash 远程端口不给（remote.mjs 的名单），只看 Origin
     }
     if (u.pathname === '/api/ack') {                // 「知道了」：意外退出的那张卡收起来，对话留在归档里
+      if (archiveBlocked) return reply(res, 200, { ok: false, error: archiveBlocked });
       const it = archive.items[String(body.sid || '')];
       if (it && it.lost) { delete it.lost; saveArchive(); }
       return reply(res, 200, { ok: true });
@@ -4363,17 +6439,26 @@ const handle = async (req, res, via) => {
     if (u.pathname === '/api/processed') {          // 界面把「审完了」告诉服务：map 新增 / 更新，clear 撤销。只增不整份替换：几个页面同时开着，后开的空页面不会把别人的清掉
       const okSid = (x) => typeof x === 'string' && /^[\w-]{8,64}$/.test(x);
       const m = body.map && typeof body.map === 'object' && !Array.isArray(body.map) ? body.map : {}; let ch = false;
+      const onWall = new Set(sessions.map((x) => x.sid));      // 点的时候就在墙上：当场记成上过墙，不等下一拍扫描（点完马上关窗的也留得住）
       for (const [sid, at] of Object.entries(m).slice(0, 2000)) {
         if (!okSid(sid) || (typeof at !== 'string' && typeof at !== 'number')) continue;
-        const prev = processed.get(sid);
-        if (!prev || prev.at !== String(at)) { processed.set(sid, { at: String(at), seenAt: Date.now() }); ch = true; }
+        if (markProcessed(sid, at, Date.now(), onWall)) ch = true;
       }
       for (const sid of (Array.isArray(body.clear) ? body.clear : []).slice(0, 2000)) if (okSid(sid) && processed.delete(sid)) ch = true;
       if (ch) saveProcessed();                       // 变了才写（页面载入时整份重发，多半一笔都没变）
       return reply(res, 200, { ok: true, n: processed.size });
     }
     if (u.pathname === '/api/send') {
-      return reply(res, 200, await sendTo(String(body.sid || ''), String(body.text || '').trim(), body.files, !!req.headers.origin || !!rem));   // 带 Origin 的界面、配过对的手机 = 他本人（Antigravity 只认这两种）
+      const sid = String(body.sid || ''), human = !!req.headers.origin || !!rem;   // 带 Origin 的界面、配过对的手机 = 他本人（Antigravity 只认这两种）
+      const args = [sid, String(body.text || '').trim(), body.files, human];
+      const sent = (r) => { if (human && r.ok) resumeAfterSend(sid); return r; };   // 本人发话成功才解除这个窗口的重启静默：老读法和 stream 走同一处（reboot.test 按这一句核）
+      if (body.stream !== true) return reply(res, 200, sent(await sendTo(...args)));
+      // stream：一行一个 JSON。收下了先回 {"stage":"accepted"}（界面亮 ✓），最后一行和不带 stream 的应答一字不差（ok / delivered / error）。不带 stream 的老读法（手机、脚本）不变
+      res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
+      let r; try { r = await sendTo(...args, '', { accepted: () => res.write(JSON.stringify({ stage: 'accepted' }) + '\n') }); }
+      catch (e) { r = { ok: false, error: String((e && e.message) || e) }; }      // 头已经发出去了，不能再走外层的 reply
+      try { sent(r); } catch (e) { console.error('reboot-unmute', (e && (e.code || e.message)) || e); }      // 同上：解除静默出错只记日志，发话本身已经成了
+      return res.end(JSON.stringify(r) + '\n');
     }
     if (u.pathname === '/api/upload') {             // 粘贴 / 拖进来的文件：存到 uploads，回它的路径
       const m = String(body.data || '').match(/^(?:data:[^;,]*;base64,)?([A-Za-z0-9+/=\s]+)$/);
@@ -4405,10 +6490,18 @@ const handle = async (req, res, via) => {
       return reply(res, 200, { ok: true, files: out });
     }
     if (u.pathname === '/api/focus') return reply(res, 200, await focusSession(String(body.sid || '')));
-    if ((u.pathname === '/api/archive' || u.pathname === '/api/delete') && isAgySid(String(body.sid || ''))) { const bad = agyReject({}, !!req.headers.origin || !!rem); if (bad) return reply(res, 200, { ok: false, error: bad }); }   // 停掉 / 删掉 agy 窗口也只认他本人
-    if (u.pathname === '/api/archive') return reply(res, 200, archiveSession(String(body.sid || ''), body.force === true));
-    if (u.pathname === '/api/unarchive') return reply(res, 200, await unarchive(String(body.sid || ''), !!req.headers.origin || !!rem));
-    if (u.pathname === '/api/delete') return reply(res, 200, await deleteSession(String(body.sid || '')));
+    if (u.pathname === '/api/delete' && isAgySid(String(body.sid || ''))) { const bad = agyReject({}, agyHuman(!!req.headers.origin || !!rem)); if (bad) return reply(res, 200, { ok: false, error: bad }); }   // 删掉 agy 的归档只认他本人
+    // 这三个里面的 scanSessions() 被节流后可能排在 250 毫秒以后：等它扫完再回，回完马上读 /api/state 的照旧看到新的墙（和节流之前一样）
+    if (u.pathname === '/api/archive') {
+      const sid = String(body.sid || ''); let closeWhy = '';
+      if (isAgySid(sid)) { const g = agyCloseGate(body, !!req.headers.origin || !!rem); if (g.bad) return reply(res, 200, { ok: false, error: g.bad }); closeWhy = g.why; }   // 停掉 agy 窗口：他本人，或别的窗口带 why（agyCloseGate）
+      const r = archiveSession(sid, body.force === true);
+      if (closeWhy && r.ok && r.keep !== undefined) agyCloseLog(sid.slice(0, 8) + ' archive' + (body.force === true ? ' force' : ''), closeWhy);   // 只记这一次真归档的（已经在归档里的重试也回 ok、不带 keep）；打断在跑的写 force
+      await scanSessions();
+      return reply(res, 200, r);
+    }
+    if (u.pathname === '/api/unarchive') { const r = await unarchive(String(body.sid || ''), !!req.headers.origin || !!rem); await scanSessions(); return reply(res, 200, r); }
+    if (u.pathname === '/api/delete') { const r = await deleteSession(String(body.sid || '')); await scanSessions(); return reply(res, 200, r); }
     if (u.pathname === '/api/new') {
       // 开窗口的一方（比如总指挥窗口）可以只说档位 tier（heavy / standard / light），由 route.mjs 翻成模型和强度；不说档位就和以前一样。
       // 档位写错在这里直接拦下，不开窗口：悄悄退回默认，调用方会以为已经省了钱。账号（account）是另一维，和档位互不影响。
@@ -4419,10 +6512,10 @@ const handle = async (req, res, via) => {
       if (body.provider === 'droid') { const bad = droidReject(body); if (bad) return reply(res, 200, { ok: false, error: bad }); }   // 要在 routeNew 之前：它把 codex 以外的都当 claude 翻档位
       if (body.provider === 'antigravity') {                 // 同上，而且整个不走 routeNew / 派活单 / 认调用方：只有他本人开（见 agy.mjs）
         if (!CONFIG.antigravity) return reply(res, 200, { ok: false, error: 'Antigravity 没有打开（config.json 的 antigravity）' });
-        const human = !!req.headers.origin || !!rem, bad = agyReject(body, human, agyModels && agyModels.ids);
-        if (bad) { console.log(`agy ${new Date().toISOString()} - reject ${human ? 'param' : 'not-human'}`); return reply(res, 200, { ok: false, error: bad }); }
+        const human = !!req.headers.origin || !!rem, bad = agyReject(body, agyHuman(human), agyModels && agyModels.ids);
+        if (bad) { console.log(`agy ${new Date().toISOString()} - reject ${agyHuman(human) ? 'param' : 'not-human'}`); return reply(res, 200, { ok: false, error: bad }); }
         const r = await newSession(String(body.prompt || ''), String(body.cwd || '~'), { provider: 'antigravity', model: body.model || '', human, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null });
-        if (r.ok) await refreshPanes();
+        if (r.ok) { await refreshPanes(); try { await refreshPending(); } catch {} pokeState(); }
         return reply(res, 200, r);
       }
       const rt = routeNew({ provider: body.provider, model: body.model, effort: body.effort, tier: body.tier });
@@ -4439,7 +6532,11 @@ const handle = async (req, res, via) => {
         prompt = bf.text + (prompt.trim() ? '\n\n' + prompt.trim() : '');
       }
       const r = await newSession(prompt, String(body.cwd || '~'), { provider: body.provider, model: rt.model, effort: rt.effort, account: body.account, fromUi: !!req.headers.origin, files: body.files, project: body.project && typeof body.project === 'object' ? body.project : null, codeMode: body.codeMode === true, ...(body.provider === 'droid' ? { auto: body.auto } : {}) });
-      if (r.ok) { await refreshPanes(); if (rt.tier) console.log(`route ${new Date().toISOString()} ${r.name} ${rt.tier} ${body.provider === 'codex' ? 'codex' : 'claude'} ${rt.model || '-'} ${rt.effort}`); if (withBrief) console.log(`brief ${new Date().toISOString()} ${r.name} ok`); }
+      if (r.ok) { await refreshPanes(); try { await refreshPending(); } catch {} pokeState(); if (rt.tier) console.log(`route ${new Date().toISOString()} ${r.name} ${rt.tier} ${body.provider === 'codex' ? 'codex' : 'claude'} ${rt.model || '-'} ${rt.effort}`); if (withBrief) console.log(`brief ${new Date().toISOString()} ${r.name} ok`); }
+      // Auto 选档第一步（12/9）：他本人开的 Claude 窗口（AUTO_WATCH_PICKED：选没选模型都算），开完再在后台问一次档位，只写日志（不 await：开窗口不等它）
+      if (r.ok) { const ao = { human: !!req.headers.origin || !!rem, provider: body.provider, model: body.model, effort: body.effort, tier: body.tier, brief: body.brief, prompt: body.prompt };
+        const sv = (x) => (typeof x === 'string' ? x.trim().slice(0, 40) : '');
+        if (AUTO_WATCH_PICKED ? autoWatch(ao) : autoEligible(ao)) shadowTier(body.prompt, r.name, rt, { opened: new Date().toISOString(), claudeName: r.claudeName || '', picked: { model: sv(body.model), effort: sv(body.effort) }, eligible: autoEligible(ao) }); }
       if (r.ok && withBrief) r.brief = true;               // 带了派活单才带 brief: true；没带的应答和以前一样
       if (r.ok && who) {
         const w = await who;
@@ -4491,6 +6588,11 @@ const handle = async (req, res, via) => {
       if (r.ok) console.log(r.kind === 'gallery' || r.kind === 'canvas' ? `preview ${new Date().toISOString()} ${r.kind} ${r.dir} ${r.items.length}/${r.total}` : `preview ${new Date().toISOString()} ${r.kind} ${r.dir}/${r.name}`);
       return reply(res, 200, r.ok ? r : { ok: false, reason: r.error, error: r.error === 'missing' ? '这个文件不在了：' + p : r.error === 'not-ready' ? '预览还没准备好，过一秒再点' : '这个文件不能在这里预览' });   // reason 不是 not-ready 时界面改走 /api/open（no-preview：文件夹、Word 这类；missing：由 /api/open 报同一句错）
     }
+    if (u.pathname === '/api/preview/stat') {       // 自动刷新（12/1）：图、PDF、音视频、文本、图集开着时，界面每 1.5 秒问一次这几个网址的文件变了没有。只回 mtime 和大小（preview.mjs 的 stat：同一把钥匙），不在了回 null，编号不认得（被挤掉、服务重启过）回 false；不记日志（一秒多一次）
+      if (!fromBoard(req)) return reply(res, 403, { ok: false, error: '只接受总控台自己的页面' });
+      if (!Array.isArray(body.urls)) return reply(res, 200, { ok: false, error: '不是网址列表' });
+      return reply(res, 200, { ok: true, stats: body.urls.slice(0, 400).map((x) => preview.stat(x)) });
+    }
     if (u.pathname === '/api/remote/preview') {     // 手机远程的预览（C1）：只给这个会话对话里出现过的文件，见 rpEvidence / rpFile
       if (!rem || !rem.dev) return reply(res, 403, { ok: false, error: '只给手机远程用' });
       const sid = typeof body.sid === 'string' ? body.sid : '', sid8 = (/^[\w-]{1,8}/.exec(sid) || [''])[0];
@@ -4504,7 +6606,7 @@ const handle = async (req, res, via) => {
           const f = rpFile(raw, ev);
           if (f.why || (f.kind !== 'image' && f.kind !== 'video')) { skipped++; continue; }
           if (seen.has(f.real)) continue; seen.add(f.real);
-          if (items.length < 200) items.push({ name: f.name, kind: f.kind, dir: f.dir, url: rpKey(rem.dev, rem.login, f) });
+          if (items.length < 200) items.push({ name: f.name, kind: f.kind, dir: f.dir, url: rpKey(rem.dev, rem.login, f), v: f.v });   // v：这一份内容的版本，和取到时的 x-file-version 一样（12/22）
         }
         if (!items.length) return no('gallery-empty', 404, 'no-preview', '这些图不在这段对话里，或者打不开了');
         remoteLog(`rpreview ${rem.dev.id} ${sid8} ok gallery ${items.length}`);
@@ -4515,7 +6617,7 @@ const handle = async (req, res, via) => {
         const g = rpGallery(f.real, f.id);
         if (g.why === 'missing') return no('folder-missing', 404, 'missing', '这个文件夹不在了');
         if (g.why) return no('folder-' + g.why, 200, 'no-preview', g.why === 'shallow' ? '主目录这一层的文件夹远程不列' : '这个文件夹里不是一组图或视频，远程看不了');
-        const items = g.media.map((m) => ({ name: m.name, kind: m.kind, dir: f.real, url: rpKey(rem.dev, rem.login, { real: m.real, name: m.name, id: m.id }) }));
+        const items = g.media.map((m) => ({ name: m.name, kind: m.kind, dir: f.real, url: rpKey(rem.dev, rem.login, { real: m.real, name: m.name, id: m.id }), v: m.v }));
         remoteLog(`rpreview ${rem.dev.id} ${sid8} ok folder ${items.length}`);
         return reply(res, 200, { ok: true, kind: 'gallery', name: path.basename(f.real), dir: f.real, total: g.total, truncated: g.truncated, items });
       }
@@ -4525,9 +6627,28 @@ const handle = async (req, res, via) => {
       if (f.why) return no(f.why, 404, 'not-in-conversation', '这个文件不在这段对话里，远程不给看');
       const r = { ok: true, kind: f.kind, name: f.name, dir: f.dir };
       if (f.kind === 'text' || f.kind === 'markdown') { const o = rpOpen(f.real, f.id), t = o && readText(f.real, o.size, o.fd); if (o) fs.closeSync(o.fd); if (!t) return no('missing', 404, 'missing', '这个文件不在了'); r.text = t.text; r.truncated = t.truncated; }   // 从核过的那个 fd 读（11/22）
-      else r.url = rpKey(rem.dev, rem.login, f);
+      else { r.url = rpKey(rem.dev, rem.login, f); r.v = f.v; }
       remoteLog(`rpreview ${rem.dev.id} ${sid8} ok ${f.kind} ${rpName(f.name)}`);
       return reply(res, 200, r);
+    }
+    if (u.pathname === '/api/remote/work') {        // 手机「作品」（12/16）：按作品 id 取原件的钥匙网址（钥匙同远程预览：绑这台设备、登录名、真身和 dev+ino，30 分钟）。只给作品索引里的，见 workFile
+      if (!rem || !rem.dev) return reply(res, 403, { ok: false, error: '只给手机远程用' });
+      const one = typeof body.id === 'string', ids = one ? [body.id] : body.ids;
+      if (!Array.isArray(ids) || !ids.length || ids.length > 60 || !ids.every((x) => typeof x === 'string' && WORK_ID.test(x))) { remoteLog(`rwork ${rem.dev.id} deny bad-ids`, 'rw:bad'); return reply(res, 400, { ok: false, reason: 'bad', error: '不是作品编号（一次最多 60 个）' }); }
+      const items = [], why = {}; let skipped = 0;
+      for (const id of [...new Set(ids)]) {
+        const f = workFile(id);
+        if (f.why) { skipped++; why[f.why] = (why[f.why] || 0) + 1; continue; }
+        items.push({ id, name: f.name, kind: f.kind, url: rpKey(rem.dev, rem.login, f), v: f.v });
+      }
+      const whyLine = Object.entries(why).map(([k, n]) => k + ':' + n).join(',');
+      if (one) {
+        if (!items.length) { const k = Object.keys(why)[0]; remoteLog(`rwork ${rem.dev.id} deny ${k}`); return reply(res, k === 'no-preview' ? 200 : 404, { ok: false, reason: k === 'missing' ? 'missing' : k === 'no-preview' ? 'no-preview' : 'not-in-works', error: k === 'missing' ? '原件不在了' : k === 'link' ? '这是指到别处的链接，远程不给看' : k === 'unverified' ? '这一项没法确认是新交付的（旧版作品索引收的，或者对话记录被改写、换过文件以后才收进来），远程先不给看' : k === 'hidden' ? '点开头的文件夹（.ssh、.git 这类）远程不给看' : k === 'no-preview' ? '这种文件远程预览不了' : '这个作品不在作品索引里了' }); }
+        remoteLog(`rwork ${rem.dev.id} ok ${items[0].kind} ${rpName(items[0].name)}`);
+        return reply(res, 200, { ok: true, kind: items[0].kind, name: items[0].name, url: items[0].url, v: items[0].v });
+      }
+      remoteLog(`rwork ${rem.dev.id} ok many ${items.length}${skipped ? ' skip ' + whyLine : ''}`);
+      return reply(res, 200, { ok: true, kind: 'gallery', total: items.length, truncated: false, skipped, items });   // total 同远程预览（能给的个数）：跳过的另记 skipped，手机「全部存」不重复算
     }
     if (u.pathname === '/api/reveal') {             // 只在访达里选中，不直接打开（路径是模型写的，不能当命令跑）
       let p = String(body.path || '').trim().replace(/^~(?=$|\/)/, HOME);
@@ -4539,8 +6660,8 @@ const handle = async (req, res, via) => {
     if (u.pathname === '/api/answer') {             // 用户在卡片上点了选择框里的某一项（只对总控台自己开的后台会话）
       const name = String(body.name || '');
       if (!/^ccb-[\w-]+$/.test(name)) return reply(res, 400, { ok: false, error: '不是总控台开的会话' });
-      if (Object.hasOwn(agys, name)) { const bad = agyReject({}, !!req.headers.origin || !!rem); if (bad) return reply(res, 200, { ok: false, error: bad }); }   // agy 的选择框（多半是「允许跑这条命令吗」）也只有他本人能点
-      return reply(res, 200, await answerDialog(name, Number(body.option), String(body.text || ''), Object.hasOwn(droids, name) ? parseDroidDialog : parseDialog));
+      if (Object.hasOwn(agys, name)) { const bad = agyReject({}, agyHuman(!!req.headers.origin || !!rem)); if (bad) return reply(res, 200, { ok: false, error: bad }); }   // agy 的选择框（多半是「允许跑这条命令吗」）也只有他本人能点
+      return reply(res, 200, await answerRoute(name, body, rem));
     }
     if (u.pathname === '/api/attach') {             // 把后台会话接到一个终端标签里看
       const name = String(body.name || '');
@@ -4550,8 +6671,18 @@ const handle = async (req, res, via) => {
     if (u.pathname === '/api/cancel') {             // 取消一个还没跑起来的新会话（只关自己开的）
       const name = String(body.name || '');
       if (!/^ccb-[\w-]+$/.test(name) || !pending.some((p) => p.name === name)) return reply(res, 404, { ok: false, error: '没有这个待处理的新任务' });
+      let closeWhy = '';
+      if (Object.hasOwn(agys, name) || fs.existsSync(agyTapFile(name))) { const g = agyCloseGate(body, !!req.headers.origin || !!rem); if (g.bad) return reply(res, 200, { ok: false, error: g.bad }); closeWhy = g.why; }   // 取消「启动中」的 Antigravity：他本人，或别的窗口带 why（agyCloseGate）；登记丢了只剩 tap 的（重复份）也是 Antigravity
       const r = await tmuxFor(name, ['kill-session', '-t', name]);
+      if (closeWhy && r.ok) agyCloseLog(name + ' cancel', closeWhy);
       launches.delete(name);
+      if (r.ok) dupPanes.delete(name);
+      if (r.ok) {   // 当场清掉，不等 pruneWins 数拍：卡片立刻消失，设置文件不留到下一次同名窗口
+        pending = pending.filter((p) => p.name !== name);
+        pendDone = ++pendN;   // 取消这一刻已经开始、还没算完的那次 refreshPending 从此算旧：它算完不会把刚取消的这个窗格写回 pending（12/8 换底，审查「换底」第 5 条）
+        if (Object.hasOwn(droids, name)) { const a = droids[name]; delete droids[name]; droidAmbig.delete(name); dropDroidSettings(a && a.settings); if (a && a.sid) droidTracks.delete(a.sid); saveDroids(); }
+        else if (Object.hasOwn(agys, name)) { const a = agys[name]; delete agys[name]; if (a && a.cid) agyTracks.delete(a.cid); dropAgyFiles(name); saveAgys(); }
+      }
       return reply(res, 200, { ok: r.ok, error: r.err });
     }
     return reply(res, 404, { error: 'not found' });
@@ -4565,6 +6696,7 @@ server.on('error', (e) => { console.error('listen', e.message); process.exit(1);
 const preview = startPreview({ port: PREVIEW_PORT, home: HOME_REAL, log: (m) => console.log(`preview ${new Date().toISOString()} ${m}`) });
 server.listen(PORT, '127.0.0.1', () => {
   console.log(`cc-board ${new Date().toISOString()} http://127.0.0.1:${PORT}/?k=${TOKEN} pid=${process.pid}`);
+  if (small) small.start();                          // 清掉上一次留下的临时小图。同一条：端口是自己的了才清
   sweepVoiceAtStart();                               // 端口是自己的了才清上一次留下的转写进程组（FIX-2 N1）
   if (REMOTE.on && REMOTE_PORT_BAD) { remoteDown = 'bad port'; remoteLog(`listen 远程端口写错（${REMOTE_PORT_RAW.slice(0, 20)}），不听，手机连不上`); }
   else if (REMOTE.on) {                              // 远程端口：只在 remote 开着时听，也只听 127.0.0.1（tailscale serve 在本机转过来）。听不上不连累总控台本身
@@ -4581,14 +6713,32 @@ server.listen(PORT, '127.0.0.1', () => {
   }
   console.log(`tmux ${new Date().toISOString()} -S ${TMUX_SOCKET}`);
   if (!READONLY) for (const [sid, it] of Object.entries(archive.items)) if (it.state === 'archiving') scheduleStop(sid);   // 上次没来得及停的，接着办
-  if (!READONLY) for (const c of Object.values(archive.crashes || {})) if (c.state === 'running' || c.state === 'waiting') { c.state = 'stopped'; c.why = 'restart'; c.stop = false; }   // 排到一半服务重启了：停在那里，横幅上能接着点
+  if (!READONLY) for (const c of Object.values(archive.crashes || {})) if (c.state === 'running' || c.state === 'waiting') {
+    c.state = 'stopped'; c.why = c.reboot && c.stop ? 'user' : 'restart'; c.stop = false;
+  }
+  if (!READONLY) {
+    // 上次服务可能在存好名字后中断。原开窗回调已不在，改由本次扫描观察，不能重复开。
+    for (const [sid, it] of Object.entries(archive.items)) if (it.state === 'restoring') {
+      if (!Number.isFinite(it.restoreAt)) it.restoreAt = Date.now();
+      if (archive.crashes[it.crash]?.auto?.pending === sid) it.observing = true;
+    }
+    for (const c of Object.values(archive.crashes)) if (c.reboot && c.why === 'restart' && Array.isArray(c.tried)) {
+      c.tried = c.tried.filter(sid => archive.items[sid]?.state !== 'archived' || c.failed.includes(sid));
+      if (c.auto?.pending && !c.tried.includes(c.auto.pending)) delete c.auto.pending;
+      const observing = c.tried.filter(sid => archive.items[sid]?.state === 'restoring' && (archive.items[sid].observing || c.auto?.pending === sid));
+      c.done = Math.max(c.done, c.tried.length - c.failed.length - observing.length);
+    }
+    try {
+      rebootAtStart();
+    } catch (e) { console.error('reboot-start', e.code || e.message); }
+  }
   if (!READONLY) try { if (fs.statSync(TMUX_EXIT_LOG).size > 1 << 20) fs.writeFileSync(TMUX_EXIT_LOG, tailLines(TMUX_EXIT_LOG, 2000)); } catch {}   // 看护写的日志超过 1 MB 留最后 2000 行
-  if (!READONLY) { purgeDeleted(); purgeUploads(); purgeTaps(LIMITS_DIR); setInterval(() => { purgeDeleted(); purgeUploads(); purgeTaps(LIMITS_DIR); }, 12 * 3600 * 1000); }
+  if (!READONLY) { purgeDeleted(false); setTimeout(expireArchive, EXPIRE_DELAY_MS).unref(); purgeUploads(); purgeTaps(LIMITS_DIR); setInterval(() => { purgeDeleted(); purgeUploads(); purgeTaps(LIMITS_DIR); }, 12 * 3600 * 1000); }
   if (!READONLY) try { fs.writeFileSync(SERVER_FILE, JSON.stringify({ pid: process.pid, port: PORT, at: Date.now() }) + '\n'); } catch (e) { console.log(`datadir ${new Date().toISOString()} 记不了 ${SERVER_FILE}：${e.message}`); }
   if (CONFIG.codex) findCodex();
   if (CONFIG.droid) findDroid();
   if (CONFIG.antigravity) findAgy();
-  acctFirst = refreshAccounts().catch(() => {}); setInterval(refreshAccounts, 30000);
+  refreshAccounts(); setInterval(refreshAccounts, 30000);
   if (updater) { setTimeout(() => updater.tick(), (SANDBOX && Number(process.env.CCBOARD_UPDATE_DELAY_MS)) || 60000).unref(); setInterval(() => updater.tick(), 3600000).unref(); }   // 起来一分钟后查一次，之后每小时看一眼（一天只真连一次）
-  fastLoop(); slowLoop(); suggestLoop(); limitsLoop(); scrubTmuxEnv();
+  fastLoop(); slowLoop(); suggestLoop(); droidApiLoop(); limitsLoop(); scrubTmuxEnv(); parkLoop(); watchRecords();
 });

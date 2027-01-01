@@ -1,0 +1,79 @@
+[
+  {
+    "id": "preview-point",
+    "match": "if (!K || !docked || docked.host !== $('#pDock')) return;",
+    "what": "远程网页预览不能点「指一下」标记元素。",
+    "why": "指认要绑定本机预览端口、文件和来源卡的回话框。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-point-style",
+    "match": "if (!K || !(e.target instanceof HTMLIFrameElement)) return;",
+    "what": "远程预览框不显示指认描边和提示。",
+    "why": "样式和指认开关只发给本机预览框。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-point-message",
+    "match": "if (!K || !e.isTrusted || !e.data || typeof e.data.ccb",
+    "what": "远程不能将预览框的指认结果带回草稿。",
+    "why": "指认消息依赖本机预览源和当前打开的文件。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-finder",
+    "match": "if (!K) {   // 远程（另一台 Mac 的浏览器、手机）：没有 /api/open",
+    "what": "远程预览不能在访达中显示原件，截断文本也不能另开或下载。",
+    "why": "原件在 mini 上，远程只拿到单个文件的临时网址或有限长度的文本。",
+    "due": "未排"
+  },
+  {
+    "id": "file-diff",
+    "match": "api('/api/diff?sid='",
+    "what": "远程文件清单的 ± 按钮读不到逐笔改动。",
+    "why": "GET /api/diff 不在远程准入表。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-without-session",
+    "match": "失败只提示：远程没有 /api/open\n  if (!K && !previewSid)",
+    "what": "远程打不开没有来源会话的单个路径。",
+    "why": "远程预览只接受来源会话的对话里出现过的路径。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-open-fallback",
+    "match": "if (r.reason === 'not-ready' || !K) toast(",
+    "what": "远程预览失败后不能交给本机默认应用打开。",
+    "why": "远程不放行 /api/open，只能提示失败原因。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-pdf",
+    "match": "if (!K && r.kind === 'pdf')",
+    "what": "远程 PDF 只能下载，不能在预览里显示。",
+    "why": "远程预览使用沙盒 iframe，服务把 PDF 作为附件返回。",
+    "due": "未排"
+  },
+  {
+    "id": "gallery-without-session",
+    "match": "async function openGallery(paths) {\n  const req = ++previewReq, sid = previewSid;\n  if (!K && !previewSid)",
+    "what": "远程打不开没有来源会话的图集。",
+    "why": "批量预览也要按来源会话逐个核对路径。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-watch",
+    "match": "pwStop(); if (!K || !items.length) return;",
+    "what": "远程预览不自动跟随原件更新。",
+    "why": "轮询原件状态使用的 /api/preview/stat 只在本机开放。",
+    "due": "未排"
+  },
+  {
+    "id": "preview-canvas",
+    "match": "if (!K) { toast('画布还不能在远程预览里打开')",
+    "what": "远程不能在画布上并排预览多个网页。",
+    "why": "画布请求依赖本机 /api/preview 的多路径模式。",
+    "due": "未排"
+  }
+]

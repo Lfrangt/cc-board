@@ -14,11 +14,18 @@ const SRC = path.resolve(process.argv[2] && !process.argv[2].startsWith('--') ? 
 if (process.argv.includes('--mutants')) {
   const src = fs.readFileSync(SRC, 'utf8'); const dir = path.join(HERE, '.tmp', 'suggest-mutants'); fs.mkdirSync(dir, { recursive: true });
   const M = {
-    'typed-is-ghost':   ["if (segs.some((s) => !s.dim && s.text.replace(BLANK, ''))) return '';", "if (false) return '';"],
+    'typed-is-ghost':   ["if (segs.some((s) => !s.ghost && s.text.replace(BLANK, ''))) return '';", "if (false) return '';"],
     'no-try-filter':    ['return /^Try "/.test(g) ? \'\' : g;', 'return g;'],
-    'truecolor-is-dim': ['if (p === 38 || p === 48 || p === 58) i += ps[i + 1] === 5 ? 2 : ps[i + 1] === 2 ? 4 : 0;', 'if (false) i += 0;'],
+    'truecolor-is-dim': ['i += ps[i + 1] === 5 ? 2 : ps[i + 1] === 2 ? 4 : 0;', 'i += 0;'],
+    'grey-not-seen':    ['if (p === 38) grey = ps[i + 1] === 5 && ps[i + 2] === GHOST_FG;', ''],
+    'grey-never-ends':  ['else if (p === 39 || (p >= 30 && p <= 37) || (p >= 90 && p <= 97)) grey = false;', ''],
+    'reset-keeps-grey': ['else if (p === 0) faint = grey = false;', 'else if (p === 0) faint = false;'],
+    'name-not-seen':    ['|| (bot >= 0 && NAMED.test(pl[i].trim()))', ''],
+    'name-as-bottom':   ['(bot >= 0 && NAMED.test(pl[i].trim()))', 'NAMED.test(pl[i].trim())'],
+    'block-is-ghost':   ["if (hasPasted(raw.slice(top + 1, bot))) return '';", ''],
+    'block-by-line':    [".join('\\n'));", ".join(']'));"],
     'no-zero-row':      ["if (!zero || zero[1] !== '0') return [];", 'if (!zero) return [];'],
-    'numbering-ignored': ['rows.every((r, k) => r.n === k + 1 && r.label)', 'rows.every((r) => r.label)'],
+    'numbering-ignored': ['return rows.length && rows.every((r, k) => r.n === k + 1 && r.label)', 'return rows.length && rows.every((r) => r.label)'],
     'no-tag-refusal':   ["if (TAGS.test(text)) return '';", ''],
     'cjk-join-space':   ["/[^\\x00-\\x7f]$/.test(a) || /^[^\\x00-\\x7f]/.test(b) ? a + b : a + ' ' + b", "a + ' ' + b"],
     'no-blank-skip':    ['skip < 3', 'skip < 0'],
@@ -35,7 +42,7 @@ if (process.argv.includes('--mutants')) {
   process.exit(bad ? 1 : 0);
 }
 
-const { parseSuggest } = await import(SRC);
+const { parseSuggest, promptEmpty } = await import(SRC);
 let pass = 0, fail = 0;
 const ok = (cond, name, extra = '') => { if (cond) { pass++; console.log('  ok   ' + name); } else { fail++; console.log('  FAIL ' + name + (extra ? '  → ' + extra : '')); } };
 const same = (got, want, name) => ok(JSON.stringify(got) === JSON.stringify(want), name, JSON.stringify(got));
@@ -70,6 +77,45 @@ same(parseSuggest(screen({ composer: [GHOST('Try "how does this repo work?"')] }
 }
 same(parseSuggest(screen({ composer: [GHOST('先看\x1b[22m\x1b[2m 一下')] })), { ghost: '先看 一下', options: [] }, '灰字中途重置又重设暗色，照样是一句');
 same(parseSuggest(screen({ composer: [GHOST('先看\x1b[0m 一下')] })), null, '灰字中途变回正常颜色，后半段就是他打的字，整句不当建议');
+
+console.log('灰字换了颜色（Claude Code 2.1.354 起：前景色 240 号灰，不再是暗色）');
+{
+  const G = (t) => '\x1b[39m❯\xa0\x1b[38;5;240m' + t + '\x1b[39m';
+  const ghost = (composer, want, name) => same(parseSuggest(screen({ composer }))?.ghost ?? null, want, name);
+  ghost([G(SUG)], SUG, '240 号灰的一句是建议');
+  ghost([G('run the full test suite and'), '  \x1b[38;5;240mcommit the result\x1b[39m'], 'run the full test suite and commit the result', '折成两行的照样接回去');
+  ghost(['\x1b[39m❯\xa0我打了一半\x1b[38;5;240m ' + SUG + '\x1b[39m'], null, '他打了一半、后面跟着灰的，不是建议');
+  ghost([G('先看\x1b[39m 一下')], null, '灰的后面变回正常颜色，后半段是他打的');
+  ghost([G('先看\x1b[38;5;69m 一下')], null, '灰的后面换成别的 256 色，也不算');
+  ghost([G('先看\x1b[31m 一下')], null, '灰的后面换成基本色，也不算');
+  ghost([G('先看\x1b[22m 一下')], '先看 一下', '22 只收暗色，不收前景色');
+  ghost([G('先看\x1b[48;5;240m 一下')], '先看 一下', '背景色里的 240 不影响前景色');
+  ghost(['\x1b[39m❯\xa0\x1b[48;5;240m我打的字\x1b[49m'], null, '只有背景是 240 号灰的字是他打的');
+  const named = (composer, top = '\x1b[38;5;245m' + '─'.repeat(120) + ' 小王-01 ─') => ['⏺ 做完了，结果在桌面。', '', top, ...composer, BORDER, STATUS, ''].join('\n');
+  same(parseSuggest(named([G(SUG)])), { ghost: SUG, options: [] }, '上边框右端嵌着窗口名（12/23 量的 100 个窗口全是这样）：照样认出建议');
+  same(parseSuggest(named([GHOST(SUG)])), { ghost: SUG, options: [] }, '嵌着窗口名、建议是暗色的：也认');
+  same(parseSuggest(named([TYPED('我自己打的字')])), null, '嵌着窗口名、他自己打的字：不是建议');
+  same(parseSuggest(named([G('')])), null, '嵌着窗口名、框是空的：没有建议');
+  same(parseSuggest(named([G(SUG)], '─'.repeat(10) + ' 小王-01 ─')), null, '横线太短的不是边框');
+  same(promptEmpty(named([G(SUG)])), null, '保温用的那个判断在带名字的窗口上照旧认不出 = 不打（这次不改它）');
+  same([promptEmpty(screen({ composer: [G(SUG)] })), promptEmpty(screen({ composer: [GHOST(SUG)] }))], [false, true], '不带名字的窗口上，保温用的判断也和以前一样：240 号灰当有字，暗色算空');
+  for (const n of [239, 241, 244, 245, 246]) ghost(['\x1b[39m❯\xa0\x1b[38;5;' + n + 'm' + SUG + '\x1b[39m'], null, n + ' 号灰不是建议');
+  for (const chip of ['[Pasted text #1 +12 lines]', '[Image #2]', '[...Truncated text #1 +9 lines...]'])
+    for (const [how, c] of [['240 号灰', '\x1b[38;5;240m'], ['暗色', '\x1b[2m'], ['正常颜色', '']]) ghost(['\x1b[39m❯\xa0' + c + chip + '\x1b[0m'], null, '框里是 ' + chip + '（' + how + '），是他贴的，不是建议');
+  ghost([G('[Image\xa0#2]')], null, '占位字里是不换行空格：照样认得出是贴的');
+  ghost(['\x1b[39m❯\xa0\x1b[38;5;240m\x1b[7m[\x1b[27mImage #2]\x1b[39m'], null, '光标反显把占位字拆成两段：照样');
+  ghost(['\x1b[39m❯\xa0\x1b[38;5;240m[Pasted text\x1b[39m', '  \x1b[38;5;240m#1 +12 lines]\x1b[39m'], null, '占位字折了行：照样');
+  for (const [how, c] of [['240 号灰', '\x1b[38;5;240m'], ['暗色', '\x1b[2m']]) ghost(['\x1b[39m❯\xa0' + c + '[Pasted text #\x1b[0m', '  ' + c + '1 +12 lines]\x1b[0m'], null, '占位字正好在 # 后面折行（' + how + '）：照样');
+  ghost([G('[⧉ 选中了 3 行]')], null, '别的占位块：照样');
+  ghost([G('先看') + '再改'], null, '灰字到 39 为止，后面是他打的');
+  ghost(['\x1b[39m❯\xa0\x1b[38;5;240m先看\x1b[0m再改'], null, '灰字到 0 为止，后面是他打的');
+  same(parseSuggest(['⏺ 做完了。', BORDER, G(SUG), '\x1b[38;5;245m' + '─'.repeat(120) + ' 小王-01 ─', STATUS, ''].join('\n')), null, '嵌着窗口名的横线只能是上边框，不能当下边框');
+  // 12/23 坏掉的就是这一整屏：带窗口名、三条选项、240 号灰的建议
+  const real = (composer) => ['⏺ 做完了，结果在桌面。', '', ...band(LABELS), '', '\x1b[38;5;245m' + '─'.repeat(120) + ' 小王-01 ─', ...composer, BORDER, STATUS, ''].join('\n');
+  same(parseSuggest(real([G(SUG)])), { ghost: SUG, options: opts(LABELS) }, '带窗口名、三条选项、灰色建议：全认出来');
+  same(parseSuggest(real([G('')])), { ghost: '', options: opts(LABELS) }, '带窗口名、三条选项、没有建议：选项照样认');
+  same(parseSuggest(real([TYPED('正在打')])), { ghost: '', options: opts(LABELS) }, '带窗口名、三条选项、他正在打字：选项还在，建议没有');
+}
 
 console.log('1 / 2 / 3');
 same(parseSuggest(screen({ chips: band(LABELS), composer: [GHOST(SUG)] })), { ghost: SUG, options: opts(LABELS) }, '三条 + 灰字');

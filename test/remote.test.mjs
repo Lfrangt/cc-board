@@ -2,7 +2,7 @@
  * [INPUT]: 依赖 ../remote.mjs（或命令行给的另一份，比如改坏版）。不起服务、不碰 tmux、不联网。
  * [OUTPUT]: 逐项打印 ok / FAIL，最后一行「结果：N 过，M 没过」，退出码 0 = 全过。带 --mutants 时改跑反向对照：造若干个改坏的 remote.mjs，每个都必须让本测试变红
  * [POS]: test/ 的「手机远程」规则测试（remote.mjs 的三道拦）。测：config 的 remote 什么算开、写错一律关且不抛；Host / 登录头 / Origin 怎么认；
- *        远程能碰的接口恰好那 13 个（11/21 加远程预览，11/25 B6 上传，11/26 录音转文字）；设备凭证、配对码、设备表；APNs 配置、令牌、锁屏类别、ES256 验签、失效判定与空闲放行。
+ *        远程能碰的接口恰好那 16 个（11/21 加远程预览，11/25 B6 上传，11/26 录音转文字，12/16 作品列表和按作品取原件，12/20 只读用量）外加 GET /wk/<20 位小写十六进制>.jpg 缩略图（整串认，不前缀匹配）；设备凭证、配对码、设备表；APNs 配置、令牌、锁屏类别、ES256 验签、失效判定与空闲放行。
  *        11/25 待审阅推送（手表）：pushKinds 认设备声明的 kinds、pushItems 按设备滤 review、pushPayload 的 PUSH_REVIEW_ONE / _MANY / 混合、只含 review 不带 sound、设备表保留 push.review。
  *        接进 server.mjs 之后的端到端断言在 state.test.mjs 的 [10]，接线的改坏版在 mutants.mjs 的 remote-*。
  * [PROTOCOL]: Update this header on change, then check AGENTS.md
@@ -34,7 +34,14 @@ if (process.argv.includes('--mutants')) {
     'post-no-origin-ok':    ["  if (method !== 'GET' && h.origin === undefined) return { deny: 'no origin' };", ""],
     'bad-host-skipped':     ["    if (!TS_HOST.test(x)) return off('remote.hosts 里有不是 *.ts.net 的名字：' + String(h).slice(0, 80));", "    if (!TS_HOST.test(x)) continue;"],
     'any-domain':           ["(?:\\\\.${LABEL})*\\\\.ts\\\\.net(?::\\\\d{1,5})?$`", "(?:\\\\.${LABEL})*(?::\\\\d{1,5})?$`"],
-    'rp-api-missing':       ["'POST /api/remote/push', 'POST /api/remote/preview']", "'POST /api/remote/push']"],
+    'usage-api-missing':    ["  'GET /api/usage',", ""],
+    'rp-api-missing':       ["'POST /api/remote/push', 'POST /api/remote/preview',", "'POST /api/remote/push',"],
+    // 12/16 手机「作品」：列表、按作品取原件、缩略图
+    'works-api-missing':    ["  'GET /api/works', 'POST /api/remote/work']);", "  'POST /api/remote/work']);"],
+    'work-api-missing':     ["  'GET /api/works', 'POST /api/remote/work']);", "  'GET /api/works']);"],
+    'wk-path-prefix':       ["export const WK_PATH = /^\\/wk\\/[0-9a-f]{20}\\.jpg$/;", "export const WK_PATH = /^\\/wk\\//;"],
+    'wk-path-any-case':     ["export const WK_PATH = /^\\/wk\\/[0-9a-f]{20}\\.jpg$/;", "export const WK_PATH = /^\\/wk\\/[0-9a-f]{20}\\.jpg$/i;"],
+    'wk-any-method':        ["(method === 'GET' && WK_PATH.test(pathname))", "WK_PATH.test(pathname)"],
     'transcribe-api-missing': ["'POST /api/upload', 'POST /api/transcribe', 'POST /api/remote/push'", "'POST /api/upload', 'POST /api/remote/push'"],
     'upload-api-missing':   ["'POST /api/archive', 'POST /api/upload', 'POST /api/transcribe'", "'POST /api/archive', 'POST /api/transcribe'"],
     'rp-key-no-expiry':     ["!!it && it.exp > now && devs", "!!it && devs"],
@@ -45,7 +52,7 @@ if (process.argv.includes('--mutants')) {
     'rp-hidden-prefix':     ["r.startsWith(h + '/')", "r.startsWith(h)"],
     'rp-paths-no-code':     ["else if (CODE_PATH.test(c)) add(c.trim());", ""],
     'on-truthy':            ["  if (v.on !== true) return off('remote.on 不是 true');", "  if (!v.on) return off('remote.on 不是 true');"],
-    'allow-prefix':         ["export const allowed = (method, pathname) => REMOTE_API.has(method + ' ' + pathname);", "export const allowed = (method, pathname) => pathname.startsWith('/api/');"],
+    'allow-prefix':         ["export const allowed = (method, pathname) => REMOTE_API.has(method + ' ' + pathname) ||", "export const allowed = (method, pathname) => pathname.startsWith('/api/') ||"],
     'allow-delete':         ["'POST /api/ack',", "'POST /api/ack', 'POST /api/delete',"],
     'secret-unchecked':     ["  if (!sameHash(hashOf(m[2]), d.hash)) return { deny: 'bad device' };", ""],
     'login-not-bound':      ["  if (d.login !== login) return { deny: 'other login' };", ""],
@@ -151,13 +158,19 @@ ok(g({ host: H, 'tailscale-user-login': LOGIN }, ON, 'POST').deny === 'no origin
 for (const o of ['http://' + H, 'https://evil.com', 'https://other.tail1a2b.ts.net', 'null', 'https://' + H + ':8443', 'https://' + H + '/']) ok(g({ host: H, 'tailscale-user-login': LOGIN, origin: o }, ON, 'POST').deny === 'bad origin', 'Origin 是 ' + o + ' → 拒');
 ok(g({ host: H, 'tailscale-user-login': LOGIN, origin: 'https://evil.com' }).deny === 'bad origin', 'GET 带着别人的 Origin 也拒');
 
-console.log('\n第二道：远程能碰的接口恰好 13 个，按「方法 + 路径」整串查');
-const YES = ['GET /api/state', 'GET /api/turns', 'GET /api/archive', 'POST /api/send', 'POST /api/answer', 'POST /api/new', 'POST /api/ack', 'POST /api/processed', 'POST /api/archive', 'POST /api/upload', 'POST /api/transcribe', 'POST /api/remote/push', 'POST /api/remote/preview'];
-ok(YES.every((x) => R.allowed(...x.split(' '))) && R.REMOTE_API.size === 13, '原有九条加 B6 上传、录音转文字、设备推送登记、远程预览：放行，恰好这 13 个', [...R.REMOTE_API].join(','));
+console.log('\n第二道：远程能碰的接口恰好 16 个（外加缩略图 /wk/<编号>.jpg），按「方法 + 路径」整串查');
+const YES = ['GET /api/state', 'GET /api/turns', 'GET /api/archive', 'POST /api/send', 'POST /api/answer', 'POST /api/new', 'POST /api/ack', 'POST /api/processed', 'POST /api/archive', 'POST /api/upload', 'POST /api/transcribe', 'POST /api/remote/push', 'POST /api/remote/preview', 'GET /api/works', 'POST /api/remote/work', 'GET /api/usage'];
+ok(YES.every((x) => R.allowed(...x.split(' '))) && R.REMOTE_API.size === 16, '原有九条加 B6 上传、录音转文字、设备推送登记、远程预览、作品列表、按作品取原件、只读用量：放行，恰好这 16 个', [...R.REMOTE_API].join(','));
 const NO = ['POST /api/delete', 'POST /api/open', 'POST /api/reveal', 'POST /api/focus', 'POST /api/attach', 'POST /api/pick', 'POST /api/crash', 'POST /api/auto', 'POST /api/preview', 'POST /api/unarchive', 'POST /api/cancel',
   'POST /api/remote/pair', 'POST /api/remote/revoke', 'GET /api/remote/devices', 'POST /api/remote/claim', 'GET /health', 'GET /api/send', 'GET /api/transcribe', 'POST /api/transcribe/', 'POST /api/Transcribe', 'POST /api/state', 'GET /api/state/', 'GET /API/STATE', 'GET /api/state%20', 'GET /api/constructor', 'GET constructor', 'HEAD /api/state', 'OPTIONS /api/send'];
 const leak = NO.filter((x) => R.allowed(...x.split(' ')));
 ok(leak.length === 0, '删除、打开 / 选中文件、聚焦、去终端、选文件框、一起退出、自动续跑、预览、接回、取消、配对管理（含 claim，它另走一条路）、/health、换了方法、结尾斜杠、大小写、原型上的名字：一律不放', JSON.stringify(leak));
+const WK = '/wk/0123456789abcdef0123.jpg';
+ok(R.allowed('GET', WK) === true && R.WK_PATH.test(WK), '缩略图 GET /wk/<20 位小写十六进制>.jpg：放行（12/16 手机作品；只发作品索引里有的由 server.mjs 管）');
+const WKNO = ['POST ' + WK, 'HEAD ' + WK, 'PUT ' + WK, 'GET /wk/0123456789ABCDEF0123.jpg', 'GET /wk/0123456789abcdef012.jpg', 'GET /wk/0123456789abcdef01234.jpg', 'GET /wk/0123456789abcdef0123.png', 'GET /wk/0123456789abcdef0123.jpg/',
+  'GET /wk/0123456789abcdef0123.jpgx', 'GET /wk/x/0123456789abcdef0123.jpg', 'GET /wk/', 'GET /wk/index.json', 'GET /wk/..%2Findex.json', 'GET /wk/../api/usage', 'GET /WK/0123456789abcdef0123.jpg', 'GET /wk/0123456789abcdef0123.jpg%00', 'GET /api/works/', 'POST /api/works', 'GET /api/remote/work', 'POST /api/usage', 'HEAD /api/usage', 'GET /api/usage/', 'GET /api/usage/x'];
+const wkLeak = WKNO.filter((x) => R.allowed(...x.split(' ')));
+ok(wkLeak.length === 0, '缩略图只认整串：换方法、大写、长短不对、换扩展名、结尾多东西、多一段、/wk/ 下别的名字、../、/api/works 换方法、/api/usage 换方法或加后缀：一律不放', JSON.stringify(wkLeak));
 
 console.log('\n第三道：设备凭证（只存哈希、定长比较、绑配对时的登录名）');
 const a = R.newDevice('iPhone', LOGIN, 1000), b = R.newDevice('iPad', LOGIN, 2000);
@@ -332,6 +345,55 @@ console.log('\nB6 上传：server.mjs 的 uploadPath 同一秒、同名、随机
     const p3 = mk(() => Buffer.from([9, 9]))('');
     ok(/-0909-file$/.test(p3) && fs.statSync(p3).size === 0 && (fs.statSync(p3).mode & 0o777) === 0o600, '名字为空回退 file；交出去之前已经占住一个 0600 的空文件', p3);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+}
+
+console.log('\n撤销设备：挂着的远程长轮询（server.mjs 的 stateWait / stateFlush / 撤销那几句原文抠出来，假应答收进内存，不起服务）');
+{
+  // 12/16 Astra 审 1：手机挂着 /api/state?wait= → Mac 上撤销这台 → 新交付到了，原来还回 200 和交付正文（最长 25 秒）
+  const src = fs.readFileSync(new URL('../server.mjs', import.meta.url), 'utf8');
+  const fn = (name) => (src.match(new RegExp('\\nfunction ' + name + '\\([^)]*\\) \\{[\\s\\S]*?\\n\\}')) || [''])[0];
+  const lv = (src.match(/\nconst devLive = [^\n]*/) || [''])[0];
+  const rv = src.indexOf("u.pathname === '/api/remote/revoke'"), del = src.indexOf('devices.delete(id); devSeen.delete(id);', rv), se = src.indexOf('const se = saveDevices();', del);
+  const body = [fn('stateDirty'), fn('stateFlush'), fn('stateWait'), lv, fn('waitGone'), fn('endDeviceWaits')].join('\n');
+  ok(fn('stateDirty') && fn('stateFlush') && fn('stateWait') && rv > 0 && del > rv && se > del && se - del < 400, 'stateDirty / stateFlush / stateWait 和撤销那几句都在 server.mjs 里（找不到就是改了名字，这一段要跟着改）');
+  const REVOKE = src.slice(del, se);
+  const AFTER = 'AFTER_REVOKE';
+  const run = ({ revoke = 'handler', fire = 'flush' } = {}) => {
+    const phone = { id: '0123456789abcdef' }, other = { id: 'fedcba9876543210' }, devices = new Map([[phone.id, phone], [other.id, other]]);
+    const timers = [], logs = [];
+    let fresh = false;                                                 // 新交付到了没有
+    const ctx = { waiters: new Set(), devices, devSeen: new Map(), notices: [], uiFocusAt: 0, fpLast: null, fpAt: 0, FP_MAX_MS: 3000, console,
+      stateFp: () => ['', ''], remoteLog: (m) => logs.push(m),
+      setTimeout: (f) => { timers.push(f); return timers.length; }, clearTimeout: () => {},
+      stateOut: (rem) => ({ now: 1, sessions: fresh ? [{ sid: 'A', result: AFTER }] : [], notices: [], ...(rem ? { peek: true } : {}) }),
+      stateSince: (out, v) => ({ now: out.now, v: 'b.' + (fresh ? 2 : 1), base: v, changed: out.sessions, gone: [], q: {}, notices: out.notices }),
+      reply: (res, status, d) => res.got.push({ status, d }) };
+    vm.runInNewContext(body, ctx);
+    const res = () => ({ got: [], on() {} });
+    const rPhone = res(), rOther = res(), rLocal = res();
+    ctx.stateWait({}, rPhone, { rem: { dev: phone }, peek: true, v: 'b.1', wait: 20000 });
+    ctx.stateWait({}, rOther, { rem: { dev: other }, peek: true, v: 'b.1', wait: 20000 });
+    ctx.stateWait({}, rLocal, { rem: null, peek: true, v: 'b.1', wait: 20000 });
+    const queued = ctx.waiters.size;
+    if (revoke === 'handler') vm.runInNewContext('const id = d.id;\n' + REVOKE, Object.assign(ctx, { d: phone }));
+    else if (revoke === 'map') devices.delete(phone.id);              // 不走撤销那几句，只是表里没了（核的那一道单独看）
+    const atRevoke = rPhone.got.length;
+    fresh = true;
+    if (fire === 'flush') ctx.stateFlush(null, true); else timers[0]();   // 新交付到了 / 挂满 wait
+    const sent = (r) => r.got.some((g) => g.status === 200 && JSON.stringify(g.d).includes(AFTER));
+    return { queued, atRevoke, phone: rPhone.got.map((g) => g.status), leaked: sent(rPhone), other: sent(rOther), local: sent(rLocal), left: ctx.waiters.size, logs };
+  };
+  const J = JSON.stringify;
+  const a = run();
+  ok(a.queued === 3 && !a.leaked && J(a.phone) === '[401]', '撤销以后新交付到了：撤掉的那台不拿到 200 和交付正文，只回一次 401（原来回 200 + AFTER_REVOKE）', J(a));
+  ok(a.atRevoke === 1, '撤销那一刻就结束它挂着的请求（不等下一份变化）', J(a));
+  ok(a.other && a.local, '对照：另一台没撤销的手机、本机页面照样收到新交付', J(a));
+  const b = run({ revoke: 'map' });
+  ok(!b.leaked && J(b.phone) === '[401]' && b.logs.some((l) => /revoked-in-flight 0123456789abcdef/.test(l)), '回之前再核一次：表里没了这台（没走撤销那几句），新交付照样不给它，记一行 revoked-in-flight', J(b));
+  const c = run({ revoke: 'map', fire: 'timer' });
+  ok(!c.leaked && J(c.phone) === '[401]', '挂满 wait 的那一次也核：表里没了这台 → 401，不回整份', J(c));
+  const d = run({ revoke: 'none' });
+  ok(d.leaked && J(d.phone) === '[200]' && d.left === 0, '对照：没撤销，新交付到了就回 200（证明这一段真把交付推出去了）', J(d));
 }
 
 console.log(`\n结果：${pass} 过，${fail} 没过`);

@@ -5,6 +5,9 @@
 //   · 开 Antigravity 窗口、往里发话、点它的选择框，只认他本人：带 Origin 的界面请求，或配过对的手机（远程端口）。
 //     这是防总控台自己的自动化（自动续跑、保温、别的窗口 curl /api/new）误碰，不是防有人故意伪造 Origin 头。
 //   · 自动续跑、保温、自动点信任框都不碰它（autopilot.mjs 只认 claude；保温只看 Claude 的记录；autoTrust 不对它起）。
+//   · 例外：config.json 的 antigravityAuto 设成 true 时，
+//     server.mjs 的 agyHuman() 就让别的窗口和总控台的自动化也过这道门（开、发话、点选择框、接回、停掉）；
+//     不是他本人开的窗口加 --dangerously-skip-permissions（跟前没人点「允许」），新文件夹的信任屏也替它点（agyTrustScreen）。默认关；自动续跑、保温、自动收工照旧不碰它。
 //
 // 忙 / 闲不读屏幕也不猜：agy 1.5.18 的 statusLine 每次状态变就把一份 JSON 从 stdin 交给一条命令（sh -c，≤ 300 ms 一次，5 秒超时）。
 // 总控台开窗口时用 --settings <本窗口的设置文件> 只给这一个会话挂上 statusLine（不改他全局的 agy 设置），命令就是下面的 tap：
@@ -13,6 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
 
 export const AGY_BUSY = new Set(['working', 'tool_use', 'reviewing']);     // reviewing 的意思没核到：先当在忙（它没回到 idle 就不算交付）
 export const AGY_IDLE = new Set(['idle', 'initializing', 'authenticating']);
@@ -65,7 +69,7 @@ export function agyStatus(t) {
 
 // /api/new、/api/send、/api/answer 对 Antigravity 的那道闸，和不接的参数。报错不忽略：悄悄丢掉，调用方会以为生效了（和写错档位同一个理由）
 export function agyReject(o, human, models = null) {
-  if (!human) return 'Antigravity 窗口只能由他本人从总控台界面（或配过对的手机）开、发话、点选择框、接回和停掉：总控台的自动化和别的窗口都不碰它（合规）';
+  if (!human) return 'Antigravity 窗口只能由他本人从总控台界面（或配过对的手机）开、发话、点选择框、接回、删归档：总控台的自动化和别的窗口都不碰它（合规）；停掉另有一道（server.mjs 的 agyCloseGate：别的窗口照他的话关要带 why）';
   for (const [k, what] of [['tier', '档位'], ['effort', '强度（Antigravity 的强度写在模型名里）'], ['account', '账号'], ['brief', '派活单'], ['auto', 'auto']]) if (o[k] != null && o[k] !== '') return 'Antigravity 不接' + what + '（' + k + '）';
   if (o.codeMode != null && o.codeMode !== false) return 'Code Mode 只有 Claude Code 有';
   if (o.model != null && o.model !== '') {
@@ -75,18 +79,52 @@ export function agyReject(o, human, models = null) {
   return '';
 }
 
-// 开窗口的命令行：agy [--conversation <会话号>] [--model <id>] --settings <设置文件> [-i <任务>]
-export function agyArgs({ bin, model, settings, text, cid }) {
+// 开窗口的命令行：agy [--conversation <会话号>] [--model <id>] --settings <设置文件> [--dangerously-skip-permissions] [-i <任务>]
+// skip：只给 antigravityAuto 打开时不是他本人开 / 接回的窗口
+export function agyArgs({ bin, model, settings, text, cid, skip }) {
   const a = [bin];
   if (cid) a.push('--conversation', cid);
   if (model) a.push('--model', model);
   a.push('--settings', settings);
+  if (skip) a.push('--dangerously-skip-permissions');
   if (text) a.push('-i', text);
   return a;
 }
 
 // 单引号包起来给 sh -c：数据目录 Application Support 中间有空格
 export const shq = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+
+// agy 1.5.20 在没信任过的文件夹里先弹这一屏（真机截的），带了 --dangerously-skip-permissions 也弹：
+//   Do you trust the contents of this project? / > Yes, I trust this folder / No, exit / ↑/↓ Navigate · enter Confirm
+// 只认屏幕上最后一个框：从最后一次出现的那句问话往下看，Yes 行带 > 光标、No 行不带，No 行之后只许空行、边框和那条提示，
+// 提示之后只许 agy 的状态栏（「auto · 模型 · 强度」这种用 · 隔开的一两行）。上方残留旧信任屏、下面已是别的框或输入框时，回车会落到别的框上，所以认不准一律 false
+const TRUST_Q = /^[\s│┃]*Do you trust the contents of this project\?[\s│┃]*$/;
+const TRUST_NOTE = /^[\s│┃]*Antigravity CLI requires permission to read, edit, and execute files here\.?[\s│┃]*$/;
+const TRUST_YES = /^[\s│┃]*>\s*Yes, I trust this folder[\s│┃]*$/;
+const TRUST_NO = /^[\s│┃]*No, exit[\s│┃]*$/;
+const TRUST_HINT = /^[\s│┃]*(?:↑\/↓\s+)?Navigate · enter Confirm[\s│┃]*$/;
+const TRUST_BAR = /^[^>?❯]*\S\s·\s\S[^>?❯]*$/;
+const blankish = (l) => /^[\s\u2500-\u257F]*$/.test(l);
+export function agyTrustScreen(t) {
+  const lines = String(t || '').split('\n');
+  let q = -1;
+  for (let i = lines.length - 1; i >= 0; i--) if (lines[i].includes('Do you trust the contents of this project?')) { q = i; break; }
+  if (q < 0 || !TRUST_Q.test(lines[q])) return false;
+  let i = q + 1;
+  const skip = () => { while (i < lines.length && blankish(lines[i])) i++; };
+  skip(); if (i < lines.length && TRUST_NOTE.test(lines[i])) { i++; skip(); }
+  if (!TRUST_YES.test(lines[i] || '')) return false;
+  i++; skip();
+  if (!TRUST_NO.test(lines[i] || '')) return false;
+  i++; skip();
+  if (!TRUST_HINT.test(lines[i] || '')) return false;
+  let bar = 0;
+  for (i++; i < lines.length; i++) {
+    if (blankish(lines[i])) continue;
+    if (!TRUST_BAR.test(lines[i]) || ++bar > 2) return false;
+  }
+  return true;
+}
 
 // 本窗口的 --settings 文件内容：只挂一个 statusLine，命令是「node agy.mjs tap <本窗口的 tap 文件>」
 export function agySettings(node, script, tapFile) {
@@ -102,6 +140,46 @@ export function parseAgyModels(out) {
     ids.push(m[1]); labels[m[1]] = m[2].slice(0, 80);
   }
   return ids.length ? { ids, labels } : null;
+}
+
+// 把 agy models 的扁平清单按「基础模型 + 强度」归组（11/28 Khalil：先选模型，再选强度）：
+// 「Gemini 4 Neon (High) / (XHigh) / (Medium) / (Low)」收成一个「Gemini 4 Neon」，强度排成 low → medium → high → xhigh；
+// 括号里不是强度词的（如「Orchestrator (Neon / Carbon / Argon)」）不拆，原样当独立模型。
+const AGY_EFFORTS = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const AGY_EFF_LBL = /^(.*\S)\s*\((off|none|minimal|low|medium|high|xhigh|max)\)$/i;
+const AGY_EFF_ID = /^(.*\S)-(off|none|minimal|low|medium|high|xhigh|max)$/i;
+export function groupAgyModels(ids, labels = {}) {
+  if (!Array.isArray(ids) || !ids.length) return [];
+  const list = [], byKey = new Map();
+  const put = (key, label) => {
+    let g = byKey.get(key);
+    if (!g) { g = { id: key, label, rawEfforts: [], byEffort: {}, directId: null }; byKey.set(key, g); list.push(g); }
+    return g;
+  };
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id) continue;
+    const raw = labels && typeof labels[id] === 'string' && labels[id] ? labels[id] : id;
+    const ml = raw.match(AGY_EFF_LBL), mi = !ml && raw === id ? id.match(AGY_EFF_ID) : null;
+    const m = ml || mi;
+    if (m) {
+      const eff = m[2].toLowerCase(), baseLabel = m[1].trim();
+      const key = id.toLowerCase().endsWith('-' + eff) ? id.slice(0, -(eff.length + 1)) : baseLabel;
+      const g = put(key, baseLabel);
+      if (!g.byEffort[eff]) { g.byEffort[eff] = id; g.rawEfforts.push(eff); }
+    } else {
+      const g = put(id, raw);
+      if (!g.directId) g.directId = id;
+    }
+  }
+  const rank = (e) => AGY_EFFORTS.indexOf(e);
+  return list.map((g) => {
+    const efforts = [...g.rawEfforts].sort((a, b) => rank(a) - rank(b));
+    // agy 列 Gemini 时把推荐档放第一位（如 high, xhigh, medium, low），列 Claude 时按升序（low, medium, high）：
+    // 非升序沿用 agy 排第一的；纯升序且有多档时优先 high（其次 medium），不让 Opus 默认落到 low
+    const asc = g.rawEfforts.length > 1 && g.rawEfforts.every((e, i) => e === efforts[i]);
+    const defaultEffort = !efforts.length ? null : asc ? (efforts.includes('high') ? 'high' : efforts.includes('medium') ? 'medium' : efforts[efforts.length - 1]) : g.rawEfforts[0];
+    return { id: g.id, label: g.label, efforts, defaultEffort, byEffort: g.byEffort, ...(g.directId ? { directId: g.directId } : {}) };
+  });
 }
 
 // 记录里「他说的话」：<USER_REQUEST> 里面那段（外面是 agy 附的元数据）；没有这个标签就原样
@@ -126,6 +204,76 @@ export function transcriptCandidates(home, cid, tapPath) {
   return [...new Set(out)];
 }
 
+// ── Droid / Antigravity 窗口的登记什么时候删（server.mjs 的 refreshPanes 每拍调 paneBeat 一次）──
+// 每个窗口这一拍在不在，只看它自己住的那台 tmux（上次在哪台看到它就看哪台，没看到过就看 tmux/<名字>.sock），别的套接字成不成与它无关：
+//   · 任何一台枚举成功、列表里有它 → 在，计数清零，记下 pid 和那台；
+//   · 自己那台枚举成功、列表里没有它，或套接字文件确定不在，或上次见到的 pid 已死（ESRCH）→ 确定不在：计一拍、这一拍就下墙；
+//   · 其余（超时、报错、pid 不知死活）→ 不确定：不计数、不清零。
+// 删登记要连续 PANE_MISS_BEATS 拍确定不在、从第一次确定不在起过了 pruneMs、并且登记写下后过了 grace（正在开的 Antigravity 60 秒）。
+// prev：上一拍交回的 state（{ 名字: { sock, pid, first?, n? } }），不改它。regs：{ 名字: { at, grace, home } }。
+// socks：{ 套接字: { ok: true, panes: [{ name, pid }] } | { gone: true } | { unsure: true } }，没写的套接字当不确定。dead：确定已死的 pid。
+// 交回 { state, drop: [{ name, n, first }], off: [名字], seen: { 名字: 'in' | 'out' | '?' } }。
+export const LIST_DEADLINE_MS = 4000;   // 每台套接字枚举的截止：到点还没回就当这台这一拍不确定
+export const LIST_KILL_MS = 1000;       // 截止时先 SIGTERM，过这么久还没退再 SIGKILL
+export const PANE_MISS_BEATS = 3;
+export function paneBeat(prev, { regs, socks, dead = [], now, pruneMs, beats = PANE_MISS_BEATS }) {
+  const state = {}, drop = [], off = [], seen = {}, gone = new Set(dead), listed = new Map();
+  for (const [sock, o] of Object.entries(socks || {})) if (o && o.ok && Array.isArray(o.panes)) for (const p of o.panes) if (p && !listed.has(p.name)) listed.set(p.name, { sock, pid: p.pid });
+  for (const [name, reg] of Object.entries(regs || {})) {
+    const p = prev && Object.hasOwn(prev, name) && prev[name] && typeof prev[name] === 'object' ? prev[name] : {};
+    const hit = listed.get(name);
+    if (hit) { state[name] = { sock: hit.sock, pid: hit.pid }; seen[name] = 'in'; continue; }
+    const o = socks && socks[p.sock || (reg && reg.home)];
+    const out = !!(o && (o.ok || o.gone)) || (Number.isInteger(p.pid) && p.pid > 1 && gone.has(p.pid));
+    if (!out) { state[name] = { ...p }; seen[name] = '?'; continue; }
+    const first = Number.isFinite(p.first) ? p.first : now, n = (Number.isFinite(p.n) ? p.n : 0) + 1;
+    seen[name] = 'out'; off.push(name);
+    const at = reg && reg.at, grace = (reg && reg.grace) || 0;
+    if (n >= beats && now - first >= pruneMs && Number.isFinite(at) && now - at > grace) { drop.push({ name, n, first }); continue; }
+    state[name] = { ...p, first, n };
+  }
+  return { state, drop, off, seen };
+}
+
+// droids.json / agys.json 读进来时：at 不是有限数字的（数字字符串、缺失、JSON 里的 null）改成读入那一刻的时间，从这时起照常走宽限。
+// 改前这种登记永远不删（a.at + 6000 拼成字符串或得 NaN），null 例外（null + 6000 = 6000，第一拍不在就删）。原地改，交回 [[名字, 原来的 at]] 给调用方记日志
+export function fixRegAt(regs, now) {
+  const fixed = [];
+  if (!regs || typeof regs !== 'object') return fixed;
+  for (const [k, a] of Object.entries(regs)) if (a && typeof a === 'object' && !(typeof a.at === 'number' && Number.isFinite(a.at))) { fixed.push([k, a.at]); a.at = now; }
+  return fixed;
+}
+
+// 只有 ESRCH 算确定死了；EPERM（别人的进程）、没有 pid 都不算
+export function pidGone(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try { process.kill(pid, 0); return false; } catch (e) { return e && e.code === 'ESRCH'; }
+}
+
+// 带截止的子进程：到 deadline 不论子进程退没退都交回 { ok: false, timedOut: true }，不让 Promise.all 等它；
+// 同时对它（只对 spawn 出来的这个 pid）发 SIGTERM，killAfter 后还没退再 SIGKILL。execFile 的 timeout 只发 SIGTERM，而且要等子进程真退了才回调
+export function runBounded(cmd, args, { env, deadline = LIST_DEADLINE_MS, killAfter = LIST_KILL_MS, maxBuffer = 8 << 20 } = {}) {
+  return new Promise((resolve) => {
+    let child = null, settled = false, timer = null, size = 0;
+    const out = [], err = [];
+    const finish = (r) => { if (settled) return; settled = true; if (timer) clearTimeout(timer); resolve({ pid: (child && child.pid) || 0, ...r }); };
+    const stop = (why) => {
+      finish({ ok: false, out: '', err: why, timedOut: why === 'timeout' });
+      if (!child || child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch {}
+      setTimeout(() => { if (child.exitCode === null && child.signalCode === null) try { child.kill('SIGKILL'); } catch {} }, killAfter);
+    };
+    try { child = spawn(cmd, args, { ...(env ? { env } : {}), stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { finish({ ok: false, out: '', err: String((e && e.message) || e) }); return; }
+    timer = setTimeout(() => stop('timeout'), deadline);
+    const take = (buf) => (c) => { size += c.length; if (size > maxBuffer) stop('maxBuffer'); else buf.push(c); };
+    child.stdout.on('data', take(out)); child.stderr.on('data', take(err));
+    child.on('error', (e) => finish({ ok: false, out: '', err: String((e && e.message) || e) }));
+    child.on('close', (code, signal) => {
+      const so = Buffer.concat(out).toString('utf8').replace(/\n$/, ''), se = Buffer.concat(err).toString('utf8').trim();
+      finish({ ok: code === 0, out: so, err: se || (code === 0 ? '' : 'exit ' + (signal || code)) });
+    });
+  });
+}
 // 记录里的时间：认得出的日期字符串原样；数字按量级认秒 / 毫秒 / 微秒 / 纳秒；别的写法、超出范围的 = null
 export function agyTs(v) {
   if (typeof v === 'string') return Number.isNaN(Date.parse(v)) ? null : v;

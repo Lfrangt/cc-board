@@ -1,0 +1,43 @@
+
+ ▐▛███▛█   Claude Code v2.1.332
+▝▜██████▀  Sonnet 5.5 with xhigh effort · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/claude-501/-Users-user01/00000000-0000-0000-0000-000000000000/scratchpad/askcap/work
+
+  ⎿  SessionStart:startup says: # claude-mem status
+
+     This project has no memory yet. The current session will seed it; subsequent sessions will receive auto-injected
+     context for relevant past work.
+
+     Memory injection starts on your second session in a project.
+
+     `/learn-codebase` is available if the user wants to front-load the entire repo into memory in a single pass (~5
+     minutes on a typical repo, optional). Otherwise memory builds passively as work happens.
+
+     Live activity: http://localhost:37777
+     ✨ 30 Day Free Trial — memory runs off-plan. Get up to 100% more usage from your plan
+     https://cmem.ai/pro?from=welcome-hint
+     How it works: `/how-it-works`
+
+     This message disappears once the first observation lands.
+
+     View Observations Live @ http://localhost:37777
+     ✨ 30 Day Free Trial — memory runs off-plan. Get up to 100% more usage from your plan
+     https://cmem.ai/pro?from=session-start
+
+❯ Test only. Call the AskUserQuestion tool exactly once with ONE question: "Which color?" header "Color", options: Red
+  (description: warm color), Blue (description: cool color), Green (description: nature color). Do nothing else.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ ☐ Color
+
+Which color?
+
+  1. Red
+❯ 2. Blue
+  3. Green
+     nature color
+  4. Type something.
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  5. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel

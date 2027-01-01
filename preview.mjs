@@ -4,7 +4,12 @@
  * [POS]: 总控台「内置预览」的唯一出口。server.mjs 的 /api/preview 调 register()、registerMany() 或 registerCanvas() 拿网址和类型，ui.html 按类型显示：网页、PDF 用 iframe，图和音视频用自己的元素，文本由 register() 直接读出内容，gallery（文件夹 / 一批图）排成格子墙，canvas（文件夹 / 一批网页）活着摆在一张画布上。
  *        预览页跑在另一个端口（另一个源），所以页面里的脚本读不到总控台的口令、localStorage 和 /api；
  *        网址里的随机编号就是钥匙：一个编号只开一个文件夹，只发白名单里的文件类型，不进点开头的文件夹，不顺着符号链接出去。
- * [PROTOCOL]: Update this header on change, then check CLAUDE.md
+ *        自动刷新（12/1）：GET <网址>?__m 只回 {m: mtime 毫秒, s: 字节数}（同一把钥匙、同一张白名单，钥匙外 404，编号不认得 410）；发出去的网页在 </body> 前塞 pageHooks(f) = [ESC_HOOK, refreshHook(f), pickHook()]，
+ *        refreshHook 是 pageRefresh() 原样转成字符串的一段脚本（带发出去时的 stamp、请求路径、滚动位置的键 tag）：页面在前台时每秒问一次，变了隔 300 ms 再问、两次一样才刷新并留住滚动位置，不在了只给父页面发一次 {ccb:'preview-gone'}。
+ *        pickHook 把 pagePick 放进本机网页。真实 ⌥ 点或父页开启的一次指认只回传类型、文字和位置。文件名、引用和发送归 ui.html。
+ *        withHook(html, hooks) 只改响应。serveFile 默认只有 ESC_HOOK，手机远程的 /rp/ 不刷新、不指认。
+ *        startPreview 另回 stat(网址)：界面问图 / PDF / 音视频 / 文本 / 图集变没变（只认 127.0.0.1:本端口，白名单放宽到能预览的文本类型，不发内容；编号认得但文件不在回 null，不是本端口的、编号不认得的回 false）；register / 图集的每一格带 stamp。
+ * [PROTOCOL]: Update this header on change, then check AGENTS.md
  */
 import http from 'node:http';
 import fs from 'node:fs';
@@ -49,10 +54,211 @@ const isMedia = (kind) => kind === 'image' || kind === 'video';
 // 页面自己没用掉的 Esc（没 preventDefault）告诉父页面，由总控台关预览。磁盘上的文件不动。
 // 挂在 window 的冒泡阶段：页面自己在元素、document 上的 Esc 处理先跑，它拦下了就不关。
 export const ESC_HOOK = '<script>addEventListener("keydown",function(e){if(e.key==="Escape"&&!e.defaultPrevented&&parent!==window)parent.postMessage({ccb:"preview-esc"},"*")});</script>';
-function withHook(html) {
-  const i = html.toLowerCase().lastIndexOf('</body');   // 最后一个 </body> 前面；没有就接在末尾
-  return i < 0 ? html + ESC_HOOK : html.slice(0, i) + ESC_HOOK + html.slice(i);
+
+// 自动刷新（12/1 Khalil：「我只关心交付」）：开着的预览，文件在磁盘上被改了，页面自己换成新的，不用点「重新载入」，不闪白、不跳回页顶、不弹提示。
+// 发网页时再塞一段：每 REFRESH_EVERY 毫秒向预览端口自己（同源）问一次这个文件的 mtime 和大小（同一个网址加 ?__m，只回两个数），
+// 变了以后隔 REFRESH_SETTLE 毫秒再问，连着两次一样才算写完（agent 常分几次写，不载写了一半的页）；存下滚动位置再 location.reload()，载入后滚回去。
+// 文件不在了（404）不刷新、旧画面留着，告诉父页面一次（preview-gone）；问不到（服务重启、断开）这一轮算了，下一秒接着问；编号不认得（410）停下不再问。
+// 问的是发页面时的那个路径的绝对地址（预览端口自己）：页面有 <base href> 时不往外站问，单页原型 pushState 改了地址也照样问原来那个文件、刷新回原来那个文件。
+// 只在框里跑（预览弹层、画布的每一格各问各的）；页面在后台（visibilityState 不是 visible）时一次都不问，切回来再接着问。
+// 这个函数不在服务里跑：refreshHook() 把它的源码原样塞进页面。所以它只用参数 w（页面的 window）和自己的局部变量；函数体里只写 ASCII（页面写了别的字符集也不乱）
+const REFRESH_EVERY = 1000, REFRESH_SETTLE = 300, REFRESH_TRIES = 10;
+export function pageRefresh(w, stamp, every, settle, tries, at, tag) {
+  var d = w.document, loc = w.location, home = loc.protocol + '//' + loc.host, ask = home + at + '?__m', key = 'ccb-scroll:' + tag,
+    last = stamp, timer = 0, busy = false, told = false, done = false;
+  try {
+    var ss = w.sessionStorage, kept = ss.getItem(key);
+    if (kept !== null) {
+      ss.removeItem(key);
+      var pos = JSON.parse(kept);
+      if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
+        var back = function () { w.scrollTo(pos.x, pos.y); };
+        back(); if (d.readyState !== 'complete') w.addEventListener('load', back);
+      }
+    }
+    for (var i = ss.length - 1; i >= 0; i--) {
+      var k = ss.key(i), old = null;
+      if (!k || k.indexOf('ccb-scroll:') !== 0) continue;
+      try { old = JSON.parse(ss.getItem(k)); } catch (e) {}
+      if (!old || typeof old.t !== 'number' || !(Math.abs(Date.now() - old.t) < 10000)) ss.removeItem(k);
+    }
+  } catch (e) {}
+  if (w.parent === w || typeof w.fetch !== 'function') return;
+  function seen() { return d.visibilityState === 'visible'; }
+  function same(a, b) { return a === b || (!!a && !!b && a.m === b.m && a.s === b.s); }
+  function later(ms) { return new Promise(function (r) { w.setTimeout(r, ms); }); }
+  function read() {
+    return w.fetch(ask, { cache: 'no-store' }).then(function (r) {
+      if (r.status === 404) return null;
+      if (r.status === 410) return false;
+      return r.ok ? r.json().then(function (j) { return j && typeof j.m === 'number' && typeof j.s === 'number' ? { m: j.m, s: j.s } : undefined; }) : undefined;
+    }).catch(function () { return undefined; });
+  }
+  async function check() {
+    var a = await read();
+    if (a === false) { done = true; return; }
+    if (a === undefined || same(a, last)) return;
+    for (var n = 0; n < tries; n++) {
+      await later(settle);
+      if (!seen()) return;
+      var b = await read();
+      if (b === false) { done = true; return; }
+      if (b === undefined) return;
+      if (!same(a, b)) { a = b; continue; }
+      if (b === null) { last = null; if (!told) { told = true; w.parent.postMessage({ ccb: 'preview-gone' }, '*'); } return; }
+      try { w.sessionStorage.setItem(key, JSON.stringify({ x: w.scrollX, y: w.scrollY, t: Date.now() })); } catch (e) {}
+      done = true;
+      if (loc.pathname === at) loc.reload(); else loc.replace(home + at);
+      return;
+    }
+  }
+  function arm() { if (!timer && !busy && !done && seen()) timer = w.setTimeout(tick, every); }
+  function tick() {
+    timer = 0; if (!seen()) return;
+    busy = true;
+    var end = function () { busy = false; arm(); };
+    check().then(end, end);
+  }
+  d.addEventListener('visibilitychange', function () { if (seen()) arm(); else if (timer) { w.clearTimeout(timer); timer = 0; } });
+  arm();
 }
+const REFRESH_SRC = String(pageRefresh);
+// f 是 resolve() 给的 { real, mtime, size, at }：发出去时这个文件的样子（页面里的脚本拿它比）、请求的路径 at（以后都问这个路径，页面自己 pushState 改了地址也不跟着走）。
+// 滚动位置存在 sessionStorage 里，同一个标签页里同源的页面都读得到（每个文件夹的钥匙编号不同，源是同一个预览端口）：
+// 所以键里不放路径和编号，放 tag = 文件真身对一个进程内随机钥匙的 HMAC 前 16 位，别的页面拿到键也推不出编号（12/1 审查第 1 条）
+const SCROLL_SALT = crypto.randomBytes(16);
+const scrollTag = (real) => crypto.createHmac('sha256', SCROLL_SALT).update(String(real)).digest('hex').slice(0, 16);
+const lit = (v) => JSON.stringify(v).replace(/[^\x20-\x7e]|[<>&]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));   // 进页面的字面量只用 ASCII，也拼不出 </script>
+export const refreshHook = (f) => '<script>(' + REFRESH_SRC + ')(window,' + lit({ m: f.mtime, s: f.size }) + ',' + REFRESH_EVERY + ',' + REFRESH_SETTLE + ',' + REFRESH_TRIES + ',' + lit(String(f.at)) + ',' + lit(scrollTag(f.real)) + ');</script>';
+// 和 pageRefresh 一样，函数源码直接进网页，只用 ASCII。悬停只画在本页，点了才回传。
+export function pagePick(w, armMs) {
+  if (w.parent === w) return;
+  const doc = w.document, post = (data) => w.parent.postMessage(data, '*');
+  let until = 0, timer, alt = false, pointer, mouse, hover, box, label, style;
+  const armed = () => w.Date.now() < until;
+  const kinds = { button: '\u6309\u94ae', link: '\u94fe\u63a5', heading: '\u6807\u9898', image: '\u56fe\u7247',
+    tag: '\u6807\u7b7e', para: '\u6bb5\u843d', input: '\u8f93\u5165\u6846', other: '\u5176\u4ed6' };
+  function kindOf(el) {
+    const tag = el.tagName.toLowerCase(), role = el.getAttribute('role');
+    if (tag === 'input') return /^(button|submit|reset)$/.test(el.type) ? 'button' : 'input';
+    if (tag === 'textarea' || tag === 'select') return 'input';
+    if (tag === 'button' || role === 'button') return 'button';
+    if (tag === 'a') return 'link';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (/^(img|svg|picture|canvas)$/.test(tag) || role === 'img') return 'image';
+    if (tag === 'li') return 'tag';
+    if (tag === 'p') return 'para';
+  }
+  function describe(target) {
+    if (target?.nodeType !== 1) return null;
+    let el = target, kind;
+    while (el && el !== doc.body && el !== doc.documentElement) {
+      kind = kindOf(el);
+      if (kind) break;
+      el = el.parentElement;
+    }
+    if (!kind) { el = target; kind = 'other'; }
+    if (!el || el === doc.body || el === doc.documentElement) return null;
+    // First non-blank attribute: a blank aria-label must not hide a real title, nor stop the climb to the button (12/16 Astra round 2 #7, round 3 #2)
+    const first = (e, ...ks) => { for (const k of ks) { const v = (e.getAttribute(k) || '').trim(); if (v) return v; } return ''; };
+    if (kind === 'image' && !first(el, 'aria-label', 'alt', 'title')) {
+      for (let up = el.parentElement; up && up !== doc.body && up !== doc.documentElement; up = up.parentElement) {
+        const k = kindOf(up);
+        if (k === 'button' || k === 'link') { el = up; kind = k; break; }
+      }
+    }
+    const text = kind === 'image' ? first(el, 'aria-label', 'alt', 'title')
+      : kind === 'input' ? first(el, 'aria-label', 'placeholder', 'name')
+      : el.tagName === 'INPUT' ? el.value : el.innerText;
+    // Icon-only button / link: no visible text, the name lives in aria-label / title (12/16 second reviews: otherwise two different icon buttons both quote as empty and the second is taken as a duplicate)
+    const name = (text || '').trim() || (kind === 'button' || kind === 'link' ? first(el, 'aria-label', 'title') : '');
+    return { kind, text: (name || '').slice(0, 2000), rect: el.getBoundingClientRect() };
+  }
+  function draw() {
+    const hit = style?.enabled !== false && (alt || armed()) && describe(hover);
+    if (!hit) { if (box) box.hidden = true; return; }
+    if (!box) {
+      const host = doc.createElement('div');
+      host.setAttribute('data-ccb-pick', '');
+      host.style.cssText = 'all:initial!important;position:fixed!important;inset:0!important;z-index:2147483647!important;pointer-events:none!important;overflow:hidden!important';
+      box = doc.createElement('div'); label = doc.createElement('span');
+      box.style.cssText = 'position:absolute;pointer-events:none';
+      label.style.cssText = 'position:absolute;left:-2px;padding:4px 6px;font:11px/1 monospace;white-space:nowrap;max-width:min(320px,90vw);overflow:hidden;text-overflow:ellipsis';
+      box.appendChild(label);
+      host.attachShadow({ mode: 'closed' }).appendChild(box);
+      doc.documentElement.appendChild(host);
+    }
+    const r = hit.rect;
+    box.hidden = false;
+    Object.assign(box.style, { left: r.left - 3 + 'px', top: r.top - 3 + 'px', width: r.width + 6 + 'px', height: r.height + 6 + 'px',
+      borderRadius: style?.radius, outline: '2px solid ' + (style?.accent || 'currentColor') });
+    const right = r.left > w.innerWidth / 2;
+    Object.assign(label.style, { top: r.top < 27 ? '5px' : '-24px', left: right ? 'auto' : '-2px', right: right ? '-2px' : 'auto',
+      background: style?.hud, color: style?.ink, borderRadius: style?.badge });
+    label.textContent = (style?.kinds || kinds)[hit.kind] + '\u300c' + (hit.text.trim() || style?.empty || '\uff08\u6ca1\u6709\u6587\u5b57\uff09') + '\u300d';
+  }
+  function arm(on) {
+    w.clearTimeout(timer);
+    until = on ? w.Date.now() + armMs : 0;
+    if (on) timer = w.setTimeout(() => arm(false), armMs);
+    draw();
+  }
+  w.addEventListener('message', (e) => {
+    if (!e.isTrusted || e.source !== w.parent || !e.data) return;
+    if (e.data.ccb === 'preview-arm') arm(e.data.on === true);
+    if (e.data.ccb === 'preview-pick-style') { style = e.data; draw(); }
+    if (e.data.ccb === 'preview-alt') { alt = e.data.down === true; draw(); }
+  });
+  function setAlt(down, press = false) {
+    if (alt === down && !press) return;
+    alt = down;
+    post({ ccb: 'preview-alt', down });
+    draw();
+  }
+  for (const type of ['keydown', 'keyup']) w.addEventListener(type, (e) => {
+    if (e.isTrusted && e.key === 'Alt' && !e.repeat) setAlt(type === 'keydown');
+  }, true);
+  w.addEventListener('blur', () => { pointer = mouse = hover = null; setAlt(false); draw(); });
+  w.addEventListener('mousemove', (e) => {
+    if (!e.isTrusted || (hover === e.target && alt === e.altKey)) return;
+    hover = e.target;
+    if (alt !== e.altKey) setAlt(e.altKey);
+    else if (alt || armed()) draw();
+  }, true);
+  w.addEventListener('mouseout', (e) => { if (!e.relatedTarget) { hover = null; draw(); } }, true);
+  w.addEventListener('scroll', draw, true);
+  const stop = (e) => { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); };
+  for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) w.addEventListener(type, (e) => {
+    if (!e.isTrusted || e.button !== 0 || style?.enabled === false) return;
+    if (type === 'pointerdown') { pointer = e; mouse = null; if (e.altKey) setAlt(true, true); }
+    if (type === 'mousedown') { mouse = e; if (!pointer && e.altKey) setAlt(true, true); }
+    if (armed()) stop(e);
+  }, true);
+  w.addEventListener('click', (e) => {
+    if (!e.isTrusted || style?.enabled === false) return;
+    const owned = e.defaultPrevented || pointer?.defaultPrevented || mouse?.defaultPrevented;
+    pointer = mouse = null;
+    const once = armed();
+    if (!once && !e.altKey) return;
+    if (!once && owned) { post({ ccb: 'preview-pick-owned' }); return; }
+    stop(e);
+    if (once) arm(false);
+    const hit = describe(e.target);
+    if (!hit) { if (once) post({ ccb: 'preview-pick-empty' }); return; }
+    const { kind, text, rect: r } = hit;
+    const pos = { x: Math.round(r.left + w.scrollX), y: Math.round(r.top + w.scrollY), w: Math.round(r.width), h: Math.round(r.height) };
+    post({ ccb: 'preview-pick', kind, text, pos });
+  }, true);
+}
+export const pickHook = () => '<script>(' + pagePick + ')(window,30000);</script>';
+// 远程预览（server.mjs 的 /rp/）走 serveFile 的默认 hooks，只有 ESC_HOOK
+export const pageHooks = (f) => [ESC_HOOK, refreshHook(f), pickHook()];
+export function withHook(html, hooks = [ESC_HOOK]) {
+  const add = hooks.join(''), i = html.toLowerCase().lastIndexOf('</body');   // 最后一个 </body> 前面；没有就接在末尾
+  return i < 0 ? html + add : html.slice(0, i) + add + html.slice(i);
+}
+const stampOf = (st) => ({ m: st.mtimeMs, s: st.size });
+const stampAt = (p) => { try { return stampOf(fs.statSync(p)); } catch { return null; } };   // 图集每一格发出去时的样子（界面拿它当底，开图集到第一次问之间改的也换）   // 「变了没有」只看这两个数：mtime（毫秒，带小数）和字节数
 
 const inside = (root, p) => p === root || p.startsWith(root + path.sep);
 // ── 真身和「哪些文件夹不往下钻」：本机预览（这个文件）和手机远程预览（server.mjs 的 rpResolve / rpGallery）共用这一份（11/25 起）。
@@ -86,15 +292,16 @@ export function readText(real, size, fd0) {      // 文本类最多读 TEXT_MAX 
 }
 // f = { real, type, size, fd? }；extra 是另加的响应头（远程加 CSP 沙盒）。
 // f.fd（远程预览，11/22）：调用方已经打开、核过是同一个文件的 fd，从它读、发完关掉，不再按 f.real 打开；没有 fd 时和以前一样按路径打开（本机预览）
-export function serveFile(req, res, f, extra = {}) {
+// hooks：不给 = 只有 ESC_HOOK（远程预览）。本机预览给 pageHooks(f)，再加自动刷新和指认。
+export function serveFile(req, res, f, extra = {}, hooks = [ESC_HOOK]) {
   const own = f.fd !== undefined, done = () => { if (own) try { fs.closeSync(f.fd); } catch {} };
   const head = {
     'content-type': f.type, 'cache-control': 'no-store', 'x-content-type-options': 'nosniff',
     'referrer-policy': 'no-referrer',            // 页面去外网取东西时不把带编号的网址带出去
     'accept-ranges': 'bytes', ...extra,
   };
-  if (f.type.startsWith('text/html')) {          // 网页整份发（不按段），末尾带上 Esc 的那一小段
-    let body; try { body = Buffer.from(withHook(fs.readFileSync(own ? f.fd : f.real, 'utf8')), 'utf8'); } catch { done(); res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); return res.end('404'); }
+  if (f.type.startsWith('text/html')) {          // 网页整份发（不按段），末尾带上 Esc。本机另加自动刷新和指认。
+    let body; try { body = Buffer.from(withHook(fs.readFileSync(own ? f.fd : f.real, 'utf8'), hooks), 'utf8'); } catch { done(); res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); return res.end('404'); }
     done();
     delete head['accept-ranges']; head['content-length'] = body.length;
     res.writeHead(200, head); return res.end(req.method === 'HEAD' ? undefined : body);
@@ -228,7 +435,7 @@ export function startPreview({ port, home, log = () => {} }) {
     const g = listGallery(dir); if (g.error) return { ok: false, error: g.error };
     const id = claimDir(dir);
     return { ok: true, kind: 'gallery', name: path.basename(dir), dir, total: g.total, truncated: g.truncated,
-      items: g.media.map((m) => ({ name: m.name, kind: m.kind, url: mediaUrl(id, m.name) })) };
+      items: g.media.map((m) => ({ name: m.name, kind: m.kind, url: mediaUrl(id, m.name), stamp: stampAt(m.real) })) };
   }
 
   // 一批文件 → 图集（一条交付里写了好几个图片路径）。不在了的、不是图 / 视频的、点开头的跳过，同一个文件只放一次；
@@ -241,7 +448,7 @@ export function startPreview({ port, home, log = () => {} }) {
       const kind = kindOf(path.extname(real).slice(1)), name = path.basename(real);
       if (!st.isFile() || !isMedia(kind) || name.startsWith('.')) { skipped++; continue; }
       if (seen.has(real)) continue; seen.add(real);
-      if (items.length < GALLERY_MAX) items.push({ name, kind, url: mediaUrl(claimDir(path.dirname(real)), name), dir: path.dirname(real) });
+      if (items.length < GALLERY_MAX) items.push({ name, kind, url: mediaUrl(claimDir(path.dirname(real)), name), dir: path.dirname(real), stamp: stampOf(st) });
     }
     if (!items.length) return { ok: false, error: 'no-preview' };
     return { ok: true, kind: 'gallery', total: seen.size, truncated: seen.size > items.length, skipped, items };
@@ -305,40 +512,71 @@ export function startPreview({ port, home, log = () => {} }) {
       evict();
     }
     const it = byId.get(id);
-    const r = { ok: true, kind, url: `http://127.0.0.1:${bound}/${id}/${encodeURIComponent(it.entry)}`, name: it.entry, dir: it.root };
+    const r = { ok: true, kind, url: `http://127.0.0.1:${bound}/${id}/${encodeURIComponent(it.entry)}`, name: it.entry, dir: it.root, stamp: stampOf(st) };   // stamp：界面拿它比「变了没有」（图、PDF、音视频、文本）
     if (kind === 'text' || kind === 'markdown') {
-      const t = readText(real, st.size); if (!t) return { ok: false, error: 'missing' };
-      r.text = t.text; r.truncated = t.truncated;
+      // 正文和 stamp 取自同一个打开着的文件：原来先 stat 再按路径打开，中间被换成同样大小的另一版时，回的是旧版的 stamp 配新版的正文，
+      // 界面把新版记成旧版，文件改回旧版时就一直显示新版（12/16 Astra 第二轮第 4 条）。读的时候被原地改了（读前读后 fstat 不一样）：
+      // 正文可能是半截的，stamp 给一个对不上任何一版的，界面下一轮再读
+      // O_NONBLOCK：stat 以后被换成命名管道（FIFO）时 open 不卡住，接着按「不是普通文件」回 missing（12/16 Opus 第三轮小问题 4，旧底就有）
+      let fd; try { fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch { return { ok: false, error: 'missing' }; }
+      try {
+        const a = fs.fstatSync(fd); if (!a.isFile()) return { ok: false, error: 'missing' };
+        const t = readText(real, a.size, fd), b = fs.fstatSync(fd);
+        if (!t) return { ok: false, error: 'missing' };
+        r.text = t.text; r.truncated = t.truncated;
+        r.stamp = a.mtimeMs === b.mtimeMs && a.size === b.size ? stampOf(b) : { m: -1, s: -1 };
+      } catch { return { ok: false, error: 'missing' }; } finally { fs.closeSync(fd); }
     }
     if (kind === 'page') { const vs = versionsOf(it.root, it.entry); if (vs) r.versions = vs; }   // vN.html 有兄弟版本：界面顶栏放「并排看全部版本」
     return r;
   }
 
   // 请求路径 /<编号>/<文件夹里的相对路径> → 磁盘上的真身；不合规矩的一律 null（对外都是 404，不说为什么）
-  function resolve(pathname) {
+  // loose（12/1）：只给 stat()（界面问「变了没有」）用，MIME 表外但能预览的类型（yaml、py 这类，register() 直接读内容给界面）也认；预览端口上一律不 loose
+  function resolve(pathname, loose = false) {
     const segs = pathname.split('/').slice(1);
     const it = byId.get(segs.shift());
     if (!it || !segs.length) return null;
     let parts;
     try { parts = segs.map((s) => decodeURIComponent(s)); } catch { return null; }
-    if (parts.some((s) => !s || s.startsWith('.') || /[\\/\0]/.test(s))) return null;   // 空段、..、点开头的（.git、.env、.ssh）都不发
+    if (parts.some((s) => !s || /[\\/\0]/.test(s))) return null;                     // 空段、带斜杠的
+    // 点开头的（..、.git、.env、.ssh）都不发。只有一个例外：loose（界面问「变了没有」）问的正是他点开的那个文件本身（.eslintrc.json 这类，register() 认它）（12/1 审查第 2 条）
+    if (parts.some((s) => s.startsWith('.')) && !(loose && it.entry && parts.length === 1 && parts[0] === it.entry)) return null;
     if (it.shallow && parts.length > 1) return null;
     let real;
     try { real = canon(path.join(it.root, ...parts)); } catch { return null; }
     if (!inside(it.root, real)) return null;                                          // 符号链接指到文件夹外面
     const type = MIME[path.extname(real).slice(1).toLowerCase()];
     let st; try { st = fs.statSync(real); } catch { return null; }
-    return type && st.isFile() ? { real, type, size: st.size } : null;
+    return (type || (loose && kindOf(path.extname(real).slice(1)))) && st.isFile() ? { real, type, size: st.size, mtime: st.mtimeMs, at: pathname } : null;
+  }
+
+  function sendStamp(req, res, f) {
+    const body = JSON.stringify(stampOf({ mtimeMs: f.mtime, size: f.size }));
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'content-length': Buffer.byteLength(body) });
+    res.end(req.method === 'HEAD' ? undefined : body);
+  }
+  // 界面问「这几个文件变了没有」（server.mjs 的 /api/preview/stat；图、PDF、音视频、文本、图集里没法塞脚本，由界面每 1.5 秒问）：
+  // 只认这个预览端口发出去的网址，回 { m, s }；编号认得、但文件不在了（或钥匙外、类型不认）回 null，界面只对 null 写「已被删除」；
+  // 不是这个端口的、编号不认得的（一次开了 64 个以上的预览被挤掉、服务重启过）回 false：「不知道」，界面不当成删了（12/1 审查第 6 条）
+  const knownId = (pathname) => byId.has(String(pathname).split('/')[1]);
+  function stat(url) {
+    let u; try { u = new URL(String(url)); } catch { return false; }
+    if (!bound || u.origin !== 'http://127.0.0.1:' + bound || !knownId(u.pathname)) return false;
+    const f = resolve(u.pathname, true); return f ? stampOf({ mtimeMs: f.mtime, size: f.size }) : null;
   }
 
   const server = http.createServer((req, res) => {
     const nope = (code) => { res.writeHead(code, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(String(code)); };
     if (req.headers.host !== '127.0.0.1:' + bound && req.headers.host !== 'localhost:' + bound) return nope(403);   // 挡 DNS 重绑定
     if (req.method !== 'GET' && req.method !== 'HEAD') return nope(405);
-    let f;
-    try { f = resolve(new URL(req.url, 'http://127.0.0.1').pathname); } catch { return nope(400); }   // 网址解析不了（比如 `GET //[`）：以前异常逃出这里，和服务同一个进程，整个总控台跟着退出
+    let u, f;
+    try { u = new URL(req.url, 'http://127.0.0.1'); f = resolve(u.pathname); } catch { return nope(400); }   // 网址解析不了（比如 `GET //[`）：以前异常逃出这里，和服务同一个进程，整个总控台跟着退出
+    // 自动刷新（12/1）：页面里的脚本每秒问一次「这个文件变了没有」。同一个 resolve（同一把钥匙、同一张白名单），只回 mtime 和大小，不回内容；钥匙外、不在了的和取文件一样 404。
+    // 编号不认得（被挤掉、服务重启过）回 410：页面停下不再问，不报「删了」（12/1 审查第 6 条）。只有 ?__m 分开回，取文件照旧一律 404
+    if (u.searchParams.has('__m')) return f ? sendStamp(req, res, f) : nope(knownId(u.pathname) ? 404 : 410);
     if (!f) return nope(404);
-    serveFile(req, res, f);
+    serveFile(req, res, f, {}, pageHooks(f));
   });
 
   // 端口被占（比如两份服务同时开着）就让系统随便给一个，预览照样能用
@@ -349,5 +587,5 @@ export function startPreview({ port, home, log = () => {} }) {
   server.on('listening', () => { bound = server.address().port; log(`http://127.0.0.1:${bound}`); });
   server.listen(port, '127.0.0.1');
 
-  return { register, registerMany, registerCanvas, port: () => bound };
+  return { register, registerMany, registerCanvas, stat, port: () => bound };
 }

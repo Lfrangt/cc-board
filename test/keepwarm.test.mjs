@@ -123,9 +123,10 @@ ok(gate('') === 'tmux-unknown' && gate('C ' + (T0 - 300)) === 'tmux-unknown' && 
 
 // ── promptEmpty：输入框是不是空的（照真屏幕的样子造，不带真内容）──
 const W = '─'.repeat(40), DIM = '\x1b[2m', RST = '\x1b[0m', FG = '\x1b[39m';
-const screen = (line, { above = '某段回复', confirm = false } = {}) => [above, '', W, line, W, '  friend · 7d 32%', confirm ? '  Enter to confirm · Esc to cancel' : '  ⏵⏵ bypass permissions on'].join('\n');
+const screen = (line, { above = '某段回复', confirm = false } = {}) => [above, '', W, line, W, '  extra · 7d 32%', confirm ? '  Enter to confirm · Esc to cancel' : '  ⏵⏵ bypass permissions on'].join('\n');
 ok(G.promptEmpty(screen(FG + '❯ ' + DIM + '这里是一句灰字建议' + RST)) === true, '只有灰字（Claude Code 的建议）→ 空（照总管窗口真屏幕的排版造的）');
 ok(G.promptEmpty(screen('❯ ')) === true && G.promptEmpty(screen('❯')) === true, '什么都没有 → 空');
+ok(G.promptEmpty(screen(FG + '❯ \x1b[38;5;240m这里是一句灰字建议\x1b[39m')) === false, '240 号灰的建议（2.1.354 起）：保温照旧当成有字 = 不打（12/23 定这次不放开）');
 ok(G.promptEmpty(screen('❯ abc 测试草稿')) === false, '正常颜色的字 → 不空（输入框里打了字的样子）');
 ok(G.promptEmpty(screen(FG + '❯ ' + DIM + '灰字' + RST + ' 他接着打的')) === false, '灰字后面又有正常颜色的字 → 不空');
 ok(G.promptEmpty(['x', W, '❯ ' + DIM + '第一行灰字' + RST, '  第二行他打的', W, ''].join('\n')) === false, '折到第二行的正常颜色的字 → 不空');

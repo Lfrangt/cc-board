@@ -15,10 +15,11 @@ jobs:
         with:
           node-version: 22
       - run: brew install tmux
-      - run: node --check server.mjs && node --check projects.mjs && node --check suggest.mjs && node --check limits.mjs && node --check statusline-tap.mjs && node --check accounts.mjs && node --check route.mjs && node --check preview.mjs && node --check judge.mjs && node --check org.mjs && node --check autopilot.mjs && node --check update.mjs && node --check transcribe.mjs && node --check agy.mjs
+      - run: node --check server.mjs && node --check projects.mjs && node --check suggest.mjs && node --check limits.mjs && node --check statusline-tap.mjs && node --check accounts.mjs && node --check route.mjs && node --check preview.mjs && node --check judge.mjs && node --check org.mjs && node --check autopilot.mjs && node --check update.mjs && node --check transcribe.mjs && node --check agy.mjs && node --check usage.mjs && node --check works.mjs && node --check binpath.mjs && node --check reboot.mjs && node --check smallpic.mjs
       - run: node test/projects.test.mjs
       - run: node test/suggest.test.mjs
       - run: node test/limits.test.mjs
+      - run: node test/aigw-limits.test.mjs
       - run: node test/route.test.mjs
       - run: node test/accounts.test.mjs
       - run: node test/update.test.mjs
@@ -27,7 +28,17 @@ jobs:
       - run: node test/autopilot.test.mjs
       - run: node test/judge.test.mjs
       - run: node test/org.test.mjs
+      - run: node test/usage.test.mjs
+      - run: node test/works.test.mjs   # 假主目录；缩略图要 sips（macOS 自带），没 ffmpeg 就跳过视频那几项并打印出来
+      - run: node test/works-remote.test.mjs   # 手机远程看作品（12/16）：自己起一份试验服务、配一台假手机；缩略图要 sips
+      - run: node test/rp-small.test.mjs   # 手机看图时的小图（12/22）：自己起一份试验服务；要 sips、lsof（macOS 自带），做不出 HEIC 就跳过那两项并打印出来
+      - run: node test/processed.test.mjs   # 「审完了」离墙以后留多久：取出 sweepProcessed 用假时钟跑，不起服务
+      - run: node test/reboot.test.mjs
+      - run: node test/pid-reuse.test.mjs   # 进程号复用（12/18）：自己起一份试验服务，--import 预加载让 kill(号, 0) 对点名的号回 EPERM；约 60 秒
       - run: node test/app-shell.test.mjs
+      - run: node test/cite-ui.test.mjs   # 引用条和 ⌘K 群发（从 ui.html 取函数在 Node 里跑），不开浏览器、不起服务
+      - run: node test/locale-static.test.mjs   # 静态查 tmux 调用都带 -u（参数数组和字符串里拼的），不跑 tmux
+      - run: node test/lint-remote-gaps.test.mjs   # 远程缺口表（12/20）：ui.html 里按 !K 藏界面的地方都要登记在 test/remote-gaps.json，不起服务、不到 1 秒
       - run: node test/state.test.mjs
 
   ui:
@@ -46,9 +57,7 @@ jobs:
           for i in $(seq 1 180); do [ -f test/.tmp/ui-fixture.json ] && break; sleep 1; done
           test -f test/.tmp/ui-fixture.json || { cat ui-fixture.log; exit 1; }
           node test/ui-check.mjs
-      - name: Fixture log (on failure)
-        if: failure()
-        run: tail -n 80 ui-fixture.log || true
+          node test/rp-small-web.test.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

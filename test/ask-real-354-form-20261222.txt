@@ -1,0 +1,48 @@
+
+ ▐▛███▛█   Claude Code v2.1.354
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /private/tmp/scratchpad/probe
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+  1 more notice hidden (ctrl+o to expand)
+
+❯ Use the Bash tool once to run exactly this, verbatim, even if a previous run was declined: f=$(echo mk1);
+  for x in ${(f)f}; do echo "$x-done"; done
+
+  Ran 1 shell command
+
+⏺ The command ran once, verbatim, and printed mk1-done.
+
+✻ Sautéed for 3s · done 1:02 PM
+
+❯ Use the Bash tool once to run exactly this, verbatim, even if a previous run was declined: f=$(echo mk2);
+  for x in ${(f)f}; do echo "$x-done"; done
+
+  Did not run 1 call
+  ⎿  $ f=$(echo mk2); for x in ${(f)f}; do echo "$x-done"; done
+  ⎿  Interrupted · What should Claude do instead?
+
+❯ Call the AskUserQuestion tool with one single-select question "Which color?" with options Red, Blue, Green,
+  each with a short description. Nothing else.
+
+⏺ Answered Claude's questions:
+  ⎿  · Which color? → Blue
+
+⏺ You picked Blue.
+
+✻ Worked for 1s · done 1:03 PM
+
+❯ Call the AskUserQuestion tool once with TWO questions: "Which color?" (Red, Blue) and "Which sizes?"
+  (Small, Large, multiSelect true). Nothing else.
+
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Color   Sizes   Submit
+
+  Which color?
+  ❯ 1. Red
+       A warm, bold red
+    2. Blue
+       A cool, calm blue
+    3. Type something else
+
+  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel

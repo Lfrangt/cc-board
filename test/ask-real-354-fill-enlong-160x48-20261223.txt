@@ -1,0 +1,19 @@
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Migration
+
+  │ Should we migrate the `settings.json` loader to the **new** schema now, or keep the legacy reader around until every window on the machine has been
+  │ restarted at least once?
+  ❯ 1. Migrate everything right now and drop the legacy reader completely in this release train
+       fast
+    2. Keep both readers for one more week
+       safe
+    3. Decide after the freeze
+       wait
+    4. Never migrate
+       no
+    5. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

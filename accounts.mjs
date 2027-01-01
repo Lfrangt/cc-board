@@ -1,7 +1,8 @@
 /**
  * [INPUT]: 依赖 config.json 的 accounts 数组（server.mjs 读出来交进来）；依赖 macOS 的 /usr/bin/security 读钥匙串（测试用 CCBOARD_SECURITY 换成假的）；依赖 ~/.claude.json 的 oauthAccount 认出当前登录的号。
- * [OUTPUT]: 导出 parseAccounts、parseFallback、pickDefault、accountState、wrapLaunch、wrapBackground、loginLabel、SERVICE_PREFIX。
- * [POS]: 总控台「新任务选账号」的唯一实现。server.mjs 的 newSession 调 wrapLaunch，没明说账号时先问 pickDefault（默认号到顶才退回 accountFallback.to，11/22）；/api/state 带 accountState 的结果；ui.html 只读结果，不碰钥匙串。
+ * [OUTPUT]: 导出 parseAccounts、parseFallback、pickDefault、parseAcctAuto、pickAcctAuto、accountState、wrapLaunch、wrapBackground、loginLabel、SERVICE_PREFIX。
+ * [POS]: 总控台「新任务选账号」的唯一实现。server.mjs 的 newSession 调 wrapLaunch，没明说账号时：config 有 accountAuto 就问 pickAcctAuto（按 order 挑第一个没到线的号，12/20），
+ *        没有才问 pickDefault（默认号到顶才退回 accountFallback.to，11/22）；/api/state 带 accountState 的结果；ui.html 只读结果，不碰钥匙串。
  * [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
  */
 // ───────────── 为什么这样做 ─────────────
@@ -31,7 +32,7 @@ export function parseAccounts(raw) {
   });
 }
 
-// config.json 的 accountFallback（11/22 Khalil：「我之后新建的任务开到主号」，总管 khalil-4c 定「主号真到顶才退回朋友号」）：
+// config.json 的 accountFallback（11/22 Khalil：「我之后新建的任务开到主号」，总管 khalil-4c 定「主号真到顶才退回备用号」）：
 // { to: 退到哪个号, at: 默认号读数到多少算到顶（50–100，不写 95）, toMax: 退回的号自己到多少就不往它那儿退（50–100，不写 = at）, note: 退回时追加一行的文件（完整路径，可不写） }。
 // toMax 的起因（11/22 审查）：退回的号可能自己也有一条更低的线，主号到顶时不能把新任务送到同样到顶的号；两个都到顶就照旧开默认号。
 // 写错只关掉这一项、说清原因，不连累整份 config（同 remote / apns）：返回 { fb: null | {to, at, note}, error }
@@ -64,6 +65,112 @@ export function pickDefault(defaultAccount, fb, entries, now = Date.now()) {
   const full = over(fb.to, fb.toMax === undefined ? fb.at : fb.toMax);
   if (full) return { id: defaultAccount, blocked: { key: top.key, used: Math.round(top.used), resetsAt: top.resetsAt, to: fb.to, toKey: full.key, toUsed: Math.round(full.used) } };
   return { id: fb.to, from: defaultAccount, key: top.key, used: Math.round(top.used), resetsAt: top.resetsAt };
+}
+
+// ───────────── Auto 挑号（12/20） ─────────────
+// 来历（12/20）：开新任务时不用自己选账号，服务按各号剩的额度挑。
+// 只有 accountFallback 时，两个号都快到顶就两头不退，照旧开默认号，一开就卡额度；
+// 只能自己在下拉里换号，或者手动改默认号、重置后再换回来。
+// accountAuto 把「一个默认号 + 一条退路」换成一串号：按 order 挨个看，第一个没到线的就开它；重置以后读数作废，自己回到前面的号，不用人改 config。
+// { order: ['main', 'alt', 'extra2'], line: { extra2: 80 }, hard: ['extra2'], five: 95, api: false, judge: true, note: '/…/fyi.md' }
+//   order：按先后挨个看的号（accounts 里登记过的 id，至少一个、不重复）
+//   line：各号的周额度线（50–100），没写的号 95
+//   hard：哪几个号的周额度线是硬线（order 里的 id）：周读数到了线，全都到线时的兜底也不往它上面落。比如想给某个号留余量；没有硬线时，兜底会照「剩得最多」把卡一直送进那个号
+//   five：5 小时额度线（50–100，各号一样），不写 95
+//   api：别的窗口经接口开、没带 account 的也挑（不写 = false：总管 11/22 定「接口不带 account 的保持现状」）
+//   judge：判官（自动收工、Auto 选档、自动续跑的小模型）也用这里挑的号，压过 judgeAccount（不写 = false）
+//   note：开在 order 第一个以外的号、或全都到线时追加一行的文件（完整路径，可不写）
+// 写错只关这一项、说清原因（同 accountFallback）：返回 { auto: null | {...}, error }
+export function parseAcctAuto(raw, accounts) {
+  if (raw === undefined) return { auto: null, error: null };
+  const bad = (why) => ({ auto: null, error: why });
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return bad('要是一个对象');
+  const odd = Object.keys(raw).filter((k) => !['order', 'line', 'hard', 'five', 'api', 'judge', 'note'].includes(k));
+  if (odd.length) return bad('不认识的键：' + odd.slice(0, 3).join('、').slice(0, 60));
+  if (!Array.isArray(raw.order) || !raw.order.length) return bad('order 要是至少有一个号的数组');
+  const seen = new Set();
+  for (const id of raw.order) {
+    if (typeof id !== 'string') return bad('order 里要写号的 id（字符串）');   // 写成对象时 String(id) 自己会抛，整份 config 跟着不用（Codex 审稿第 4 条）
+    if (!(accounts || []).some((a) => a.id === id)) return bad('order 里的「' + id.slice(0, 40) + '」不是 accounts 里登记过的 id');
+    if (seen.has(id)) return bad('order 里「' + id + '」写了两次');
+    seen.add(id);
+  }
+  const pct = (x) => typeof x === 'number' && Number.isFinite(x) && x >= 50 && x <= 100;
+  const line = {};
+  if (raw.line !== undefined) {
+    if (!raw.line || typeof raw.line !== 'object' || Array.isArray(raw.line)) return bad('line 要是 { 号: 线 } 的对象');
+    for (const [id, v] of Object.entries(raw.line)) {
+      if (!seen.has(id)) return bad('line 里的「' + id.slice(0, 40) + '」不在 order 里');
+      if (!pct(v)) return bad('line.' + id.slice(0, 40) + ' 要是 50 到 100 之间的数');
+      line[id] = v;
+    }
+  }
+  const hard = [];
+  if (raw.hard !== undefined) {
+    if (!Array.isArray(raw.hard)) return bad('hard 要是号的数组');
+    for (const id of raw.hard) {
+      if (typeof id !== 'string') return bad('hard 里要写号的 id（字符串）');
+      if (!seen.has(id)) return bad('hard 里的「' + id.slice(0, 40) + '」不在 order 里');
+      if (hard.includes(id)) return bad('hard 里「' + id + '」写了两次');
+      hard.push(id);
+    }
+  }
+  const five = raw.five === undefined ? 95 : raw.five;
+  if (!pct(five)) return bad('five 要是 50 到 100 之间的数');
+  if (raw.api !== undefined && typeof raw.api !== 'boolean') return bad('api 要是 true 或 false');
+  if (raw.judge !== undefined && typeof raw.judge !== 'boolean') return bad('judge 要是 true 或 false');
+  if (raw.note !== undefined && (typeof raw.note !== 'string' || !path.isAbsolute(raw.note))) return bad('note 要是完整路径');
+  return { auto: { order: [...raw.order], line: Object.fromEntries(raw.order.map((id) => [id, Object.hasOwn(line, id) ? line[id] : 95])), hard, five, api: raw.api === true, judge: raw.judge === true, note: raw.note || '' }, error: null };
+}
+
+// 挑哪个号：按 order 挨个看，跳过钥匙串里没 token 的、周读数到了自己那条 line 的、5 小时读数到了 five 的；第一个剩下的就是它。
+// 读数的认法同 pickDefault：过了截止时间的窗口不算（重置了）；没有读数 = 不知道，当没到线；带小数按原数比，给人看的 used 取整。
+// 例外（12/20）：hard 里的号一份周读数都没有就跳过（why 'noread'，带 hard，兜底也不碰）。别的号不这样：跳过了就没有新窗口开在它上面，再也读不到。
+// 过了截止时间的周读数算读到过（知道它重置了），不算读不到。服务传给这里的 entries 已经删掉了过期的窗口（limits.mjs 的 claudeLimits），
+// 所以另传 seen：取数文件里有过周读数的号（过没过期都算）。不传 seen 就只看 entries（Droid 审第 1 条）。
+// 全都到线：在有 token 的号里挑实际剩得最多的（各号这周 / 这 5 小时两个读数里高的那个最小；一样按 order），带 allOver（服务记一笔、界面提示）。
+// 不按「超线最少」：比如三个号各用到 100、97、90（第三个的线是 80）时，超线最少的是第二个（超 2），可它只剩 3%，开出来最先卡；第三个还剩 10%。线是平时的先后，到这一步看谁真有额度。
+// 兜底不碰 hard 里周读数过了线的号（跳过记录里带 hard: true）；没别的可挑就回 id '' 带 allOver，服务照旧开默认号、记一笔。
+// 一个有 token 的都没有：回 id ''，服务照旧（开默认号，没 token 由它报错）。
+// 返回 { id, skipped: [{ id, why: 'token' | 'noread' | 'week' | 'five_hour', used?, line?, resetsAt?（why 那个窗口）, backAt?（所有过线窗口都重置的那一刻）, hard? }], allOver? }
+export function pickAcctAuto(auto, entries, ready, now = Date.now(), seen = null) {
+  if (!auto) return { id: '', skipped: [] };
+  const has = new Set(ready || []), skipped = [], over = [];
+  const raw = (id) => { const e = (entries || []).find((x) => x && x.account === id); return e && Array.isArray(e.windows) ? e.windows.filter((w) => w && (w.key === 'week' || w.key === 'five_hour') && typeof w.used === 'number') : []; };
+  const live = (id) => raw(id).filter((w) => w.resetsAt > now);
+  for (const id of auto.order) {
+    if (!has.has(id)) { skipped.push({ id, why: 'token' }); continue; }
+    if (auto.hard.includes(id) && !raw(id).some((w) => w.key === 'week') && !(seen && seen.has(id))) { skipped.push({ id, why: 'noread', hard: true }); continue; }
+    const lineOf = (k) => (k === 'week' ? auto.line[id] : auto.five);
+    const hit0 = live(id).filter((w) => w.used >= lineOf(w.key)).sort((a, b) => (b.used - lineOf(b.key)) - (a.used - lineOf(a.key)) || (a.key === 'week' ? -1 : 1))[0];   // 记超得多的那个；一样多记周（重置得晚，提示里更有用）
+    if (!hit0) return { id, skipped };
+    const wk = auto.hard.includes(id) ? live(id).find((w) => w.key === 'week' && w.used >= auto.line[id]) : null;   // 硬线只看周：5 小时几个钟头就重置
+    const stop = !!wk, hit = wk || hit0;   // 过了硬线，原因记周（不然提示里写成「5 小时 100%（硬线）」，Codex 复审第 6 条）
+    const backAt = Math.max(...live(id).filter((w) => w.used >= lineOf(w.key)).map((w) => w.resetsAt));   // 所有过线窗口都重置了才回得来（Codex 审稿第 5 条）
+    const s = { id, why: hit.key, used: Math.round(hit.used), line: lineOf(hit.key), resetsAt: hit.resetsAt, backAt, ...(stop ? { hard: true } : {}) };
+    skipped.push(s); if (!stop) over.push({ id, worst: Math.max(...live(id).map((w) => w.used)) });
+  }
+  if (!skipped.some((x) => x.why !== 'token')) return { id: '', skipped };
+  if (!over.length) return { id: '', skipped, allOver: true };
+  return { id: over.reduce((a, b) => (b.worst < a.worst ? b : a)).id, skipped, allOver: true };
+}
+
+// Auto 挑号的「恢复」记账（4c 12/20：note 只在状态变的时候写，恢复也写一行）。纯函数，服务每开成一张 Auto 卡调一次。
+// st = { was: Map(号 → 回来的时刻)（上次因为额度 / 读不到跳过的号）, seq }；pick = pickAcctAuto 的结果；seq = 这次挑号的先后号。
+// 返回新的 st，另带 back: [[号, 时刻]]：这次看过、没跳过 = 恢复了。服务把恢复那行写进 note 以后才从 was 里删（写不进下次再试，Codex 第五轮第 4 条）。
+// - 先挑、后开完的那张（seq 不比上次大）什么都不改：并发时以后挑的那次看到的为准（第 3 条）
+// - 这次没看到的号（挑中的号后面的）不算恢复；这次因为没读到 token 跳过的号不知道额度，留着旧的，不算恢复（第 1 条）
+export function autoTrack(st, pick, order, seq) {
+  if (!pick || !(seq > st.seq)) return { was: st.was, seq: st.seq, back: [], fresh: false };   // fresh false：服务连跳过 / 兜底的 note 也不写（Droid 审第 3 条）
+  const seen = pick.allOver ? order : order.slice(0, order.indexOf(pick.id) + 1);
+  const skip = new Map(pick.skipped.map((x) => [x.id, x.why]));
+  const was = new Map(), back = [];
+  for (const [id, at] of st.was) {
+    if (!seen.includes(id) || skip.get(id) === 'token') { was.set(id, at); continue; }
+    if (!skip.has(id)) { back.push([id, at]); was.set(id, at); }
+  }
+  for (const x of pick.skipped) if (x.why !== 'token') was.set(x.id, x.backAt);
+  return { was, seq, back, fresh: true };
 }
 
 // 每个号钥匙串里有没有 token。只问「有没有这一项」，不取值（不带 -w），不会弹授权窗。30 秒内复用上一次的结果

@@ -14,12 +14,16 @@ const SRC = path.resolve(process.argv[2] && !process.argv[2].startsWith('--') ? 
 if (process.argv.includes('--mutants')) {
   const src = fs.readFileSync(SRC, 'utf8'); const dir = path.join(HERE, '.tmp', 'judge-mutants'); fs.mkdirSync(dir, { recursive: true });
   const M = {
-    'reads-settings':      ["'--setting-sources', '',", "'--setting-sources', 'user',"],
-    'keeps-session':       ["'--no-session-persistence', ", ''],
+    // 这三条要替换的原文，12/13 加了 waitOnArgs / parseWaitOn 之后在 judge.mjs 里变成两处，一直报「不是正好 1 处」没真考过；12/21 起带上判官自己的函数头
+    'reads-settings':      ["export function judgeArgs(model = 'haiku') {\n  return ['-p', '--model', model, '--setting-sources', '',", "export function judgeArgs(model = 'haiku') {\n  return ['-p', '--model', model, '--setting-sources', 'user',"],
+    'keeps-session':       ["'--no-session-persistence', '--output-format', 'json', '--system-prompt', JUDGE_PROMPT]", "'--output-format', 'json', '--system-prompt', JUDGE_PROMPT]"],
     'big-model':           ["export function judgeArgs(model = 'haiku')", "export function judgeArgs(model = 'opus')"],
+    'model-key-ignored':   ["test(v) ? v : 'haiku')", "test(v) ? 'haiku' : 'haiku')"],
+    'model-key-any-text':  ['/^[a-z][a-z0-9.-]{0,60}$/.test(v)', 'v.length > 0'],
+    'model-key-any-type':  ["typeof v === 'string' && ", ''],
     'yours-without-ask':   ["if (o.verdict === 'yours' && !ask) return null;", ''],
     'unknown-verdict-ok':  ["!VERDICTS.includes(o.verdict)", 'false'],
-    'is-error-ignored':    ['if (!o || o.is_error) return null;', 'if (!o) return null;'],
+    'is-error-ignored':    ["export function parseJudge(out) {\n  let res;\n  try { const o = JSON.parse(String(out || '')); if (!o || o.is_error) return null;", "export function parseJudge(out) {\n  let res;\n  try { const o = JSON.parse(String(out || '')); if (!o) return null;"],
     'no-defang':           [".replace(/<\\/?\\s*(delivery|his_last_message|title|earlier_followup)\\b[^>]*>/gi, (m) => m.replace(/</g, '‹').replace(/>/g, '›'))", ''],
     'earlier-not-defanged': ["|title|earlier_followup)\\b", "|title)\\b"],   // 11/17 car5：之前那次交付里自带的 </earlier_followup> 不拆
     'head-not-tail':       ["'…' + body.slice(-MAX_TEXT)", "body.slice(0, MAX_TEXT) + '…'"],
@@ -49,6 +53,12 @@ console.log('参数：最小的模型、不读任何设置文件（没有 hook /
 const a = J.judgeArgs();
 const after = (k) => a[a.indexOf(k) + 1];
 ok(a[0] === '-p' && after('--model') === 'haiku', 'claude -p --model haiku', a.join(' ').slice(0, 80));
+{ // 12/21：config 的 judgeModel
+  const M = J.judgeModelOf, big = J.judgeArgs(M('claude-opus-5-6'));
+  ok(M('claude-opus-5-6') === 'claude-opus-5-6' && M('sonnet') === 'sonnet', 'judgeModel：全名、别名都认');
+  ok([undefined, null, '', 5, true, {}, ['opus'], '--model', '-p', 'opus 5', 'a;b', 'Opus', 'x'.repeat(80)].every((v) => M(v) === 'haiku'), 'judgeModel：没写、不是文字、像命令行选项、带空格或分号、太长：都照旧用 haiku');
+  ok(big[big.indexOf('--model') + 1] === 'claude-opus-5-6' && JSON.stringify(big.filter((x) => x !== 'claude-opus-5-6')) === JSON.stringify(a.filter((x) => x !== 'haiku')), 'judgeModel：只换模型名，别的参数一个不变');
+}
 ok(a.includes('--setting-sources') && after('--setting-sources') === '', '--setting-sources 给空串：user / project / local 的设置都不读（群聊 hook 不会把它记成「作者 说的话」）');
 ok(a.includes('--tools') && after('--tools') === '' && a.includes('--strict-mcp-config') && a.includes('--disable-slash-commands'), '不带工具、不连 MCP、不认斜杠命令');
 ok(a.includes('--no-session-persistence') && after('--output-format') === 'json', '不存会话（不进对话记录、不上墙）；输出 JSON');
@@ -99,7 +109,7 @@ const fe = F({ ok: false, out: JSON.stringify({ is_error: true, api_error_status
 ok(fe.kind === 'error' && fe.text === 'Invalid API key · Please run /login', '别的 API 错（401）：error，原因取 result、空白压成一个', JSON.stringify(fe));
 ok(JSON.stringify(F({ ok: false, out: '', err: 'boom' })) === JSON.stringify({ kind: 'error', text: 'boom' }), '不是 json、stderr 有字：error，原因是 stderr');
 ok(F({ ok: false, out: '', err: 'API Error: 429 rate limit exceeded' }).kind === 'quota', 'stderr 里写着限流：quota');
-ok(F({ ok: false, out: '', err: '钥匙串里没有这个账号的 token（friend）' }).kind === 'error', '读不到 token（后台包法退 45）：error，不是 quota');
+ok(F({ ok: false, out: '', err: '钥匙串里没有这个账号的 token（extra）' }).kind === 'error', '读不到 token（后台包法退 45）：error，不是 quota');
 ok(JSON.stringify(F({ ok: true, out: out('我觉得可以关'), err: '' })) === JSON.stringify({ kind: null, text: '' }), '命令成功、不是 is_error：kind 是 null（那是答非所问，不是失败）');
 ok(F({ ok: false, out: JSON.stringify({ is_error: true, result: '很'.repeat(400) }), err: '' }).text.length === 160, '原因最长 160 字（会写进日志和卡片）');
 ok(F({ ok: true, out: real429, err: '' }).kind === 'quota' && F({ ok: true, out: JSON.stringify({ is_error: true, result: 'Invalid API key' }), err: '' }).kind === 'error', '命令退出码是 0、json 却是 is_error：照样按 json 分 quota / error，不当成答非所问');

@@ -3,6 +3,8 @@
  * [OUTPUT]: 导出远程准入与配对规则；APNs 配置、锁屏类别与签名规则；parseHidIdle()、pushWould() 和 PUSH_AWAY_MS 定空闲放行规则。
  *           待审阅推送（11/25）：PUSH_KINDS / pushKinds()（设备注册时声明要哪些额外类别，只认 review）、pushItems()（按设备的 push.review 滤掉 review）；pushPayload() 多 PUSH_REVIEW_ONE / PUSH_REVIEW_MANY，只含 review 的不带 sound。
  *           远程预览（C1，11/21）：pathsIn()（照 ui.html inline() 从交付正文里抽本机路径）、hiddenPath()（真身里点开头的段）、rpKeyOk() / RP_TTL / RP_KEEP（/rp/ 钥匙网址认不认）。
+ *           手机「作品」（12/16）：REMOTE_API 加 GET /api/works、POST /api/remote/work，WK_PATH 认缩略图 /wk/<20 位十六进制>.jpg（只 GET）。
+ *           远程「用量」只允许 GET /api/usage。server.mjs 去掉报告里的路径。
  * [POS]: 手机远程（经 tailscale serve 进来，11/17 Khalil 14:13 要的最小版）的三道拦：从哪个端口来、认哪些 Host、远程能碰哪些接口、凭证对不对。
  *        这里只有规则，不起进程、不读写文件（读写设备表、记日志在 server.mjs），所以 test/remote.test.mjs 能直接断言。
  *        总控台的窗口都是 --dangerously-skip-permissions：能发话 = 能在这台机器上跑任意命令。所以每一道都是「认不出就拒」，没有落到放行的分支。
@@ -115,9 +117,14 @@ export function gate(h, R, method, via) {
 // 只给看和说话：状态、对话、发话、答选择框、开新任务、知道了、审完了、归档，加 B6 上传附件（11/25：手机传照片 / 文件，存进 uploads、回路径，跟 Mac 上粘贴同一个处理），加录音转文字（11/26：手机传一段音频，Mac 本地转成文字回给手机当草稿，不联网、不自动发）。
 // 删除、打开 / 选中文件、聚焦、去终端、选文件框、自动续跑、一起退出、预览、接回、取消、配对管理本身……不在表里的一律拒。按「方法 + 路径」整串查，不做前缀匹配。
 // 上传不限文件类型（Mac 上本来就不限）：能发话的设备已经能让窗口跑任意命令，类型白名单挡不住什么；它只决定字节落在 uploads、路径交给会话。
+// 12/16 手机「作品」：看作品列表（GET /api/works，远程这份不带本机路径）、按作品 id 取原件的钥匙网址（POST /api/remote/work），加缩略图 GET /wk/<20 位十六进制>.jpg
+// （远程不认口令、认设备凭证；只发作品索引里有的）。缩略图的路径带编号，所以这一条按整串的写法认（WK_PATH），不做前缀匹配。
 export const REMOTE_API = new Set(['GET /api/state', 'GET /api/turns', 'GET /api/archive',
-  'POST /api/send', 'POST /api/answer', 'POST /api/new', 'POST /api/ack', 'POST /api/processed', 'POST /api/archive', 'POST /api/upload', 'POST /api/transcribe', 'POST /api/remote/push', 'POST /api/remote/preview']);
-export const allowed = (method, pathname) => REMOTE_API.has(method + ' ' + pathname);
+  'GET /api/usage',
+  'POST /api/send', 'POST /api/answer', 'POST /api/new', 'POST /api/ack', 'POST /api/processed', 'POST /api/archive', 'POST /api/upload', 'POST /api/transcribe', 'POST /api/remote/push', 'POST /api/remote/preview',
+  'GET /api/works', 'POST /api/remote/work']);
+export const WK_PATH = /^\/wk\/[0-9a-f]{20}\.jpg$/;
+export const allowed = (method, pathname) => REMOTE_API.has(method + ' ' + pathname) || (method === 'GET' && WK_PATH.test(pathname));
 
 // ───────────── 远程预览（C1，11/21）：只给这个会话对话里出现过的文件 ─────────────
 // 从交付正文里认出本机路径，规矩照 ui.html 的 inline()：反引号里整段是路径、[字](路径)、[字](file://…)、直接贴的 file://、直接写的 ~/… 和 /Users/<名>/…。
